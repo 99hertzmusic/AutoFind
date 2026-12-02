@@ -96,7 +96,7 @@ HitResult detectHitPitch (const std::vector<float>& mono, double rate, const Hit
 
 // What kind of audio this is: a single hit (one-shot), a drum loop, or tonal music (a key makes sense).
 enum class Material { tonal = 0, oneShot, drumLoop };
-struct MaterialInfo { Material kind = Material::tonal; float percussive = 0.0f, hitShare = 0.0f, hitAgreement = 0.0f; int strongNotes = 0; double onsetsPerSecond = 0.0; double seconds = 0.0; };
+struct MaterialInfo { Material kind = Material::tonal; float percussive = 0.0f, hitShare = 0.0f, hitShareAbove = 0.0f, hitAgreement = 0.0f; int strongNotes = 0; double onsetsPerSecond = 0.0; double seconds = 0.0; };
 // key = detectKey's result for the same audio (its chroma says how many notes are really there).
 MaterialInfo classifyMaterial (const std::vector<float>& mono, double rate, const KeyResult& key, float drumShare = 0.55f);
 // A drum loop's pitch: the pitch of its most prominent pitched hits (usually the kick).

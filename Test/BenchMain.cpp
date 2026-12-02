@@ -51,7 +51,7 @@ int main (int argc, char** argv)
                 double lr; auto low = af::downsample (mono.data(), (int) mono.size(), rate, lr);
                 const auto k = af::detectKey (low, lr);
                 const auto mt = af::classifyMaterial (low, lr, k);
-                juce::String l; l << list[i].cat << "\t" << (int) mt.kind << "\t" << mt.hitShare << "\t" << mt.strongNotes << "\t" << k.tonality << "\t" << mt.onsetsPerSecond << "\t" << mt.seconds << "\t" << af::detectLoopHitPitch (low, lr).clarity;
+                juce::String l; l << list[i].cat << "\t" << (int) mt.kind << "\t" << mt.hitShare << "\t" << mt.strongNotes << "\t" << k.tonality << "\t" << mt.onsetsPerSecond << "\t" << mt.seconds << "\t" << af::detectLoopHitPitch (low, lr).clarity << "\t" << list[i].path << "\t" << mt.hitShareAbove;
                 const std::lock_guard<std::mutex> g (m); out.add (l);
             }
         };

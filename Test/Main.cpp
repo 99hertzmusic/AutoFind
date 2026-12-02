@@ -709,6 +709,142 @@ static void sampleTests (const juce::File& outDir)
     }
 }
 
+// ── 5b. Never clips (1.1.1) + full drum loops ───────────────────────────────
+// A full house drum loop: a boomy kick (long low body), 16th hats, a clap on 2 + 4.
+static Buf fullDrumLoop (double bpm, double bars, double fs)
+{
+    const int n = (int) std::lround (bars * 4.0 * 60.0 / bpm * fs);
+    Buf b (2, n); b.clear();
+    juce::Random r (11);
+    const double beat = 60.0 / bpm;
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = i / fs;
+        const double tb = std::fmod (t, beat);
+        double v = 0.4 * std::sin (twoPi * (52.0 * tb + 90.0 * (1.0 - std::exp (-tb * 40.0)) / 40.0)) * std::exp (-tb * 7.0);   // long body
+        v += 0.3 * (r.nextFloat() * 2.0 - 1.0) * std::exp (-tb * 400.0);                                                        // click
+        const double th = std::fmod (t, beat * 0.25);
+        v += 0.45 * (r.nextFloat() * 2.0 - 1.0) * std::exp (-th * 80.0);                                                        // hats
+        const double tc = std::fmod (t + beat, 2.0 * beat);
+        v += 0.6 * (r.nextFloat() * 2.0 - 1.0) * std::exp (-tc * 25.0);                                                        // clap
+        for (int c = 0; c < 2; ++c) b.setSample (c, i, (float) (0.45 * v));
+    }
+    return b;
+}
+
+static void safetyTests()
+{
+    std::printf ("\n== Never clips + full drum loops (1.1.1) ==\n");
+    // Full drum loop: the overall hit share sits under the old 0.55 line (the kick's body reads as sustained), the
+    // share above 150 Hz doesn't.
+    {
+        auto d = fullDrumLoop (128, 4, SR);
+        auto mono = monoOf (d);
+        double lr = 0; auto low = af::downsample (mono.data(), (int) mono.size(), SR, lr);
+        const auto mt = af::classifyMaterial (low, lr, af::detectKey (low, lr));
+        std::printf ("    full loop: hit share %.2f, above 150 Hz %.2f, %.1f onsets/s\n", mt.hitShare, mt.hitShareAbove, mt.onsetsPerSecond);
+        check (mt.hitShare < 0.55f, "... the case 1.1.0 missed: overall hit share under 0.55");
+        check (mt.kind == af::Material::drumLoop, "full drum loop (boomy kick + hats + clap): a drum loop (kind " + juce::String ((int) mt.kind) + ")");
+        // The real one from the 1.1.0 report (Sam's House Drums Vol 1), through the drop path, when it's on this computer.
+        const auto f = juce::File::getSpecialLocation (juce::File::userHomeDirectory)
+                           .getChildFile ("Desktop/Business/Products/House Drums Volume 1/Loops/Full Loops/Full Loop 1 - 128.wav");
+        if (f.existsAsFile())
+        {
+            auto p = makeProc (hz::LicenceInfo::pro);
+            p->setSongKey (7, true);
+            juce::String err;
+            p->loadSample (f, err); p->renderNowForTest();
+            auto smp = p->getSample();
+            check (smp != nullptr && smp->kind == 2, "House Drums 'Full Loop 1 - 128': a drum loop (kind " + juce::String (smp != nullptr ? smp->kind : -1)
+                   + (smp != nullptr ? ", hit at " + keymath::noteName (smp->root, false) : juce::String()) + "), not E\xe2\x99\xad minor");
+        }
+        else std::printf ("    (skipped, not on this computer: Full Loop 1 - 128.wav)\n");
+        auto ch = chords ({ { 45, 57, 60, 64 }, { 41, 53, 57, 60 }, { 48, 55, 60, 64 }, { 43, 55, 59, 62 } }, 128, 2, SR);
+        auto cm = monoOf (ch); double lr2 = 0; auto clow = af::downsample (cm.data(), (int) cm.size(), SR, lr2);
+        check (af::classifyMaterial (clow, lr2, af::detectKey (clow, lr2)).kind == af::Material::tonal, "chord loop with 2-beat changes: still tonal");
+    }
+    // Every render + export peaks at or under -1 dBFS and is 32-bit float: a hot synthetic loop always, plus the
+    // website demo loops when they're on this computer (Sam's own packs; not in the repo).
+    struct Src { juce::String what; Buf audio; double fs; juce::String name; int root; bool minor; double bpm; };
+    std::vector<Src> srcs;
+    {
+        auto hot = chords ({ { 36, 48, 51, 55, 60, 63 }, { 41, 53, 56, 60, 65 }, { 43, 55, 59, 62, 67 }, { 36, 48, 51, 55, 60, 63 } }, 120, 2, SR);
+        hot.applyGain (juce::Decibels::decibelsToGain (-0.3f) / hot.getMagnitude (0, hot.getNumSamples()));
+        srcs.push_back ({ "hot loop (-0.3 dBFS), +5 st, 120 -> 128", hot, SR, "hot_loop_120_Cm", 5, true, 128 });
+        // bright saw stabs, -0.3 dBFS: shifting moves the partials' phases, so the render peaks above the source
+        const int n = (int) (SR * 4.0); Buf saw (2, n); saw.clear();
+        for (int i = 0; i < n; ++i)
+        {
+            const double t = i / SR, tb = std::fmod (t, 0.25);
+            double v = 0; for (int h = 1; h <= 30; ++h) v += std::sin (twoPi * 130.81 * h * t) / h;
+            for (int c = 0; c < 2; ++c) saw.setSample (c, i, (float) (v * std::exp (-tb * 6.0)));
+        }
+        saw.applyGain (juce::Decibels::decibelsToGain (-0.3f) / saw.getMagnitude (0, n));
+        srcs.push_back ({ "hot saw stabs (-0.3 dBFS), -3 st", saw, SR, "saw_stabs_120_C", 9, true, 120 });
+    }
+    const auto products = juce::File::getSpecialLocation (juce::File::userHomeDirectory).getChildFile ("Desktop/Business/Products");
+    struct Demo { const char* path; int root; bool minor; double bpm; };
+    for (auto d : { Demo { "Products/MIDI/Piano House MIDI Volume 2/WAV/LATE NIGHT - DMINOR.wav", 5, true, 128 },
+                    Demo { "Hard House & Hard Dance Stabs & One-Shots Volume 1/Loops/Chord Loops/CHORD LOOP - NEON TIDE - Am - 140 BPM - TRANCELLA.wav", 7, true, 128 },
+                    Demo { "Products/MIDI/Piano House MIDI Volume 2/WAV/SUMMER 89 - FMINOR.wav", 7, true, 122 } })
+    {
+        const auto f = products.getChildFile (d.path);
+        double fs = 44100; auto b = f.existsAsFile() ? readWav (f, fs) : Buf();
+        if (b.getNumSamples() == 0) { std::printf ("    (skipped, not on this computer: %s)\n", f.getFileName().toRawUTF8()); continue; }
+        srcs.push_back ({ f.getFileName(), b, fs, f.getFileNameWithoutExtension(), d.root, d.minor, d.bpm });
+    }
+    const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("autofind-safety-test");
+    for (auto& src : srcs)
+    {
+        auto p = makeProc (hz::LicenceInfo::pro, src.fs);
+        p->setSongKey (src.root, src.minor);
+        TestPlayHead ph; ph.bpm = src.bpm;
+        run (*p, Buf (2, BS), BS, &ph);
+        juce::String err;
+        p->loadSampleAudio (src.audio, src.fs, src.name, "", err);
+        p->renderNowForTest();
+        auto l = p->getLoop();
+        if (l == nullptr) { check (false, src.what + ": rendered"); continue; }
+        const float lp = l->audio.getMagnitude (0, l->audio.getNumSamples());
+        folder.deleteRecursively();
+        auto f = p->exportLoop (err, folder);
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::AudioFormatReader> rd (wav.createReaderFor (f.createInputStream().release(), true));
+        float ep = 0; bool over1 = false;
+        if (rd != nullptr)
+        {
+            Buf e ((int) rd->numChannels, (int) rd->lengthInSamples);
+            rd->read (&e, 0, (int) rd->lengthInSamples, 0, true, true);
+            ep = e.getMagnitude (0, e.getNumSamples());
+            for (int c = 0; c < e.getNumChannels(); ++c) for (int i = 0; i < e.getNumSamples(); ++i) over1 |= std::abs (e.getSample (c, i)) > 1.0f;
+        }
+        const float lim = afind::safePeak * 1.0001f;
+        check (rd != nullptr && rd->usesFloatingPointData && rd->bitsPerSample == 32, src.what + ": export is 32-bit float");
+        check (! over1 && ep <= lim && lp <= lim, src.what + ": export peak " + juce::String (juce::Decibels::gainToDecibels (ep), 2)
+               + " dBFS, playback peak " + juce::String (juce::Decibels::gainToDecibels (lp), 2) + " dBFS (safety gain "
+               + juce::String (juce::Decibels::gainToDecibels (l->safetyGain), 2) + " dB), nothing over 1.0");
+        // Sample playback in place of the track: the plugin's output stays under -1 dBFS too.
+        ph.playing = true;
+        auto out = run (*p, Buf (2, BS), (int) (src.fs * 6), &ph);
+        check (out.getMagnitude (0, out.getNumSamples()) <= lim, src.what + ": plugin output while the sample plays peaks "
+               + juce::String (juce::Decibels::gainToDecibels (out.getMagnitude (0, out.getNumSamples())), 2) + " dBFS");
+    }
+    folder.deleteRecursively();
+    // LIVE SHIFT (the track itself, not a dropped sample): report how far the shifter moves peaks. Not limited: the
+    // track's level is the user's, a DAW runs in float, and a constant gain would need the whole track up front.
+    for (auto& src : srcs)
+    {
+        auto p = makeProc (hz::LicenceInfo::pro, src.fs);
+        p->setTrackFoundForTest ((src.root + 9) % 12, src.minor);   // 3 semitones below the song key: shifts +3
+        p->setSongKey (src.root, src.minor);
+        TestPlayHead ph; ph.bpm = src.bpm;
+        auto out = run (*p, src.audio, src.audio.getNumSamples() * 2, &ph);
+        const float in = src.audio.getMagnitude (0, src.audio.getNumSamples());
+        std::printf ("    live shift %+d st, %s: in %.2f dBFS, out %.2f dBFS\n", p->resolve().plan.total, src.what.toRawUTF8(),
+                     juce::Decibels::gainToDecibels (in), juce::Decibels::gainToDecibels (out.getMagnitude (0, out.getNumSamples())));
+    }
+}
+
 // ── 6. State ─────────────────────────────────────────────────────────────────
 static void stateTests()
 {
@@ -1059,6 +1195,7 @@ int main (int argc, char** argv)
     liveShiftTests();
     learnTests();
     sampleTests (outDir);
+    safetyTests();
     stateTests();
     allocationTests();
     editorTests();

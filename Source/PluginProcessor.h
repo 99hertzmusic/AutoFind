@@ -126,6 +126,7 @@ public:
         using Ptr = juce::ReferenceCountedObjectPtr<Loop>;
         juce::AudioBuffer<float> audio;             // one loop at the song tempo + key
         double hostBpm = 120.0, rate = 44100.0; int bars = 1; float semis = 0.0f;
+        float safetyGain = 1.0f;                    // constant gain that brought the render's peak to -1 dBFS (1 = none)
         bool oneShot = false;                       // a pitched one-shot (no loop, no playback in place of the track)
         double playBpm = 120.0;                     // what it plays at: the song tempo, or half / double it (closest to the sample's own)
         double beats = 4.0;                         // song beats per loop

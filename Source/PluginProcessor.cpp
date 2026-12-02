@@ -675,6 +675,10 @@ void AutoFindAudioProcessor::renderIfNeeded()
     else ok = afrender::renderLoop (src, spec, l->audio);
     if (ok)
     {
+        // Stretching / shifting moves the phases, so peaks can come out several dB above the source (a -2.9 dBFS piano
+        // loop rendered at +3.4). One constant gain keeps the loop at or under -1 dBFS for playback and export.
+        const float pk = l->audio.getMagnitude (0, l->audio.getNumSamples());
+        if (pk > afind::safePeak) { l->safetyGain = afind::safePeak / pk; l->audio.applyGain (l->safetyGain); }
         l->playBpm = spec.hostBpm; l->hostBpm = host > 0 ? host : spec.hostBpm;
         l->beats = juce::jmax (1.0, spec.bars * 4.0 * l->hostBpm / spec.hostBpm);
         l->rate = spec.rate; l->bars = spec.bars; l->semis = spec.semis; l->key = key;
@@ -745,6 +749,7 @@ juce::File AutoFindAudioProcessor::exportLoop (juce::String& error, const juce::
     auto f = folder.getChildFile (name + ".wav");
     f.deleteFile();
     // Two passes of the loop: easy to see it loops in the DAW, and it's still exactly whole bars.
+    // 32-bit float, already at or under -1 dBFS (renderIfNeeded), so it never clips in any DAW.
     const int passes = l->oneShot ? 1 : 2;
     juce::AudioBuffer<float> two (l->audio.getNumChannels(), l->audio.getNumSamples() * passes);
     for (int c = 0; c < two.getNumChannels(); ++c)
@@ -753,7 +758,8 @@ juce::File AutoFindAudioProcessor::exportLoop (juce::String& error, const juce::
     std::unique_ptr<juce::OutputStream> os (f.createOutputStream());
     if (os == nullptr) { error = "CAN'T WRITE " + f.getFileName().toUpperCase(); return {}; }
     auto w = wav.createWriterFor (os, juce::AudioFormatWriterOptions().withSampleRate (l->rate)
-                                          .withNumChannels (two.getNumChannels()).withBitsPerSample (24));
+                                          .withNumChannels (two.getNumChannels()).withBitsPerSample (32)
+                                          .withSampleFormat (juce::AudioFormatWriterOptions::SampleFormat::floatingPoint));
     if (w == nullptr) { error = "CAN'T WRITE A WAV HERE"; return {}; }
     w->writeFromAudioSampleBuffer (two, 0, two.getNumSamples());
     w.reset();

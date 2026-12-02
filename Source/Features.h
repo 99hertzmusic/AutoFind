@@ -11,6 +11,7 @@ inline constexpr double learnSeconds     = 20.0;   // seconds of real (non-silen
 inline constexpr double maxSampleSeconds = 60.0;   // dropped samples are trimmed to this
 inline constexpr float  silenceDb        = -55.0f; // quieter than this isn't "the track playing"
 inline constexpr int    maxNudge         = 12;     // manual +- semitones on top of the automatic shift
+inline constexpr float  safePeak         = 0.8912509f;   // -1 dBFS: rendered samples (playback + export) never peak above it
 
 // ── THE FREE / UPGRADE SPLIT ──────────────────────────────────────────────────
 // true = needs the upgrade (licence key or 7-day trial). false = free.

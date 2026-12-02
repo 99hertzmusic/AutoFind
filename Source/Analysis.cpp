@@ -684,7 +684,7 @@ HitResult detectLoopHitPitch (const std::vector<float>& x, double rate);
 
 // Share of the energy that is percussive: harmonic / percussive split by median filters on the spectrogram
 // (sustained partials are smooth across time, hits are smooth across frequency).
-static float percussiveShare (const std::vector<float>& x, double rate)
+static float percussiveShare (const std::vector<float>& x, double rate, float* aboveShare = nullptr, double aboveHz = 150.0)
 {
     const int order = 10, N = 1 << order, hop = N / 4, bins = N / 2;
     const int frames = (int) x.size() / hop - 3;
@@ -703,7 +703,8 @@ static float percussiveShare (const std::vector<float>& x, double rate)
     }
     const int kh = 8, kp = 8;
     std::vector<float> tmp (17);
-    double pE = 0, tE = 0;
+    double pE = 0, tE = 0, pA = 0, tA = 0;
+    const int firstAbove = (int) std::ceil (aboveHz * N / rate);
     for (int f = 0; f < F; ++f)
         for (int b = 1; b < bins; ++b)
         {
@@ -717,9 +718,11 @@ static float percussiveShare (const std::vector<float>& x, double rate)
             const double P = tmp[(size_t) (n / 2)];
             const double X = S[(size_t) f * bins + b];
             const double e = X * X;
-            tE += e;
-            if (H * H + P * P > 0) pE += e * (P * P) / (H * H + P * P);
+            const double pe = H * H + P * P > 0 ? e * (P * P) / (H * H + P * P) : 0.0;
+            tE += e; pE += pe;
+            if (b >= firstAbove) { tA += e; pA += pe; }
         }
+    if (aboveShare != nullptr) *aboveShare = tA > 0 ? (float) (pA / tA) : 0.0f;
     return tE > 0 ? (float) (pE / tE) : 0.0f;
 }
 
@@ -736,7 +739,7 @@ MaterialInfo classifyMaterial (const std::vector<float>& x, double rate, const K
     for (size_t i = 1; i + 1 < env.size(); ++i)
         if (env[i] > 0.3 * mx && env[i] >= env[i - 1] && env[i] > env[i + 1]) ++onsets;
     m.onsetsPerSecond = onsets / std::max (0.1, m.seconds);
-    m.percussive = m.hitShare = percussiveShare (x, rate);
+    m.percussive = m.hitShare = percussiveShare (x, rate, &m.hitShareAbove);
     // Attacks: the loudness (10 ms steps) jumps by 2x within 30 ms to at least a quarter of the loudest point.
     int attacks = 0;
     {
@@ -750,6 +753,11 @@ MaterialInfo classifyMaterial (const std::vector<float>& x, double rate, const K
     }
     if (m.seconds < 3.0 && attacks <= 1) m.kind = Material::oneShot;
     else if (m.percussive > drumShare) m.kind = Material::drumLoop;
+    // Full drum loops: a kick's long low body reads as "sustained", which pulls the overall share under drumShare.
+    // Above 150 Hz (hats, snares, claps, the kick's click) a drum loop is still mostly hits; melodic loops aren't.
+    // (1.1.1: 400 + 319 melodic loops keep a key 93.7% -> 93.6%; Splice drum loops 93.4% -> 96.2%; Sam's own
+    // drum loops and breaks 66% -> 87%.)
+    else if (m.percussive > 0.4f && m.hitShareAbove > 0.65f && m.onsetsPerSecond >= 1.0) m.kind = Material::drumLoop;
     // The same pitch hit over and over (a clap / tom / kick pattern with a ringing body): nearly every hit agrees on
     // one note. (Tuned on 612 Splice loops: drum loops 93% found, melodic loops 93-94% keep a key.)
     else if (m.onsetsPerSecond >= 1.0)
