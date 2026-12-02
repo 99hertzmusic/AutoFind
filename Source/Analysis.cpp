@@ -1,0 +1,537 @@
+// AutoFind: key + tempo detection (see Analysis.h).
+#include "Analysis.h"
+#include <juce_dsp/juce_dsp.h>
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <regex>
+
+namespace af
+{
+namespace
+{
+constexpr double pi = 3.14159265358979323846;
+
+// Key profiles, C first (major then minor). Sources: Essentia key.cpp (Faraldo et al. 2016 EDMA / bgate / braw,
+// Temperley 1999, Krumhansl 1990, Shaath 2011).
+struct Prof { float maj[12], min[12]; };
+const Prof& profile (int p)
+{
+    p -= 1;   // profLoops isn't a profile
+    static const Prof v[] = {
+        { { 1.00f, 0.29f, 0.50f, 0.40f, 0.60f, 0.56f, 0.32f, 0.80f, 0.31f, 0.45f, 0.42f, 0.39f },     // edma
+          { 1.00f, 0.31f, 0.44f, 0.58f, 0.33f, 0.49f, 0.29f, 0.78f, 0.43f, 0.29f, 0.53f, 0.32f } },
+        { { 1.00f, 0.00f, 0.42f, 0.00f, 0.53f, 0.37f, 0.00f, 0.77f, 0.00f, 0.38f, 0.21f, 0.30f },     // bgate
+          { 1.00f, 0.00f, 0.36f, 0.39f, 0.00f, 0.38f, 0.00f, 0.74f, 0.27f, 0.00f, 0.42f, 0.23f } },
+        { { 5.0f, 2.0f, 3.5f, 2.0f, 4.5f, 4.0f, 2.0f, 4.5f, 2.0f, 3.5f, 1.5f, 4.0f },                // temperley
+          { 5.0f, 2.0f, 3.5f, 4.5f, 2.0f, 4.0f, 2.0f, 4.5f, 3.5f, 2.0f, 1.5f, 4.0f } },
+        { { 6.35f, 2.23f, 3.48f, 2.33f, 4.38f, 4.09f, 2.52f, 5.19f, 2.39f, 3.66f, 2.29f, 2.88f },     // krumhansl
+          { 6.33f, 2.68f, 3.52f, 5.38f, 2.60f, 3.53f, 2.54f, 4.75f, 3.98f, 2.69f, 3.34f, 3.17f } },
+        { { 6.6f, 2.0f, 3.5f, 2.3f, 4.6f, 4.0f, 2.5f, 5.2f, 2.4f, 3.7f, 2.3f, 3.4f },                // shaath
+          { 6.5f, 2.7f, 3.5f, 5.4f, 2.6f, 3.5f, 2.5f, 5.2f, 4.0f, 2.7f, 4.3f, 3.2f } },
+        { { 1.0000f, 0.1573f, 0.4200f, 0.1570f, 0.5296f, 0.3669f, 0.1632f, 0.7711f, 0.1676f, 0.3827f, 0.2113f, 0.2965f },   // braw
+          { 1.0000f, 0.2330f, 0.3615f, 0.3905f, 0.2925f, 0.3777f, 0.1961f, 0.7425f, 0.2701f, 0.2161f, 0.4228f, 0.2272f } },
+    };
+    return v[p >= 0 && p < (int) (sizeof (v) / sizeof (v[0])) ? p : 0];
+}
+
+float pearson (const float* a, const float* b, int n)
+{
+    double ma = 0, mb = 0;
+    for (int i = 0; i < n; ++i) { ma += a[i]; mb += b[i]; }
+    ma /= n; mb /= n;
+    double sab = 0, saa = 0, sbb = 0;
+    for (int i = 0; i < n; ++i) { const double x = a[i] - ma, y = b[i] - mb; sab += x * y; saa += x * x; sbb += y * y; }
+    return saa > 1e-20 && sbb > 1e-20 ? (float) (sab / std::sqrt (saa * sbb)) : 0.0f;
+}
+
+void scoreKeys (const std::array<float, 12>& c, int prof, std::array<float, 24>& out)
+{
+    const auto& P = profile (prof);
+    for (int k = 0; k < 12; ++k)
+    {
+        float rot[12];
+        for (int i = 0; i < 12; ++i) rot[i] = c[(size_t) ((i + k) % 12)];
+        out[(size_t) k]      = pearson (rot, P.maj, 12);
+        out[(size_t) k + 12] = pearson (rot, P.min, 12);
+    }
+}
+
+struct Peak { float freq, mag; };
+
+// Spectral peaks of every frame (Hann window), magnitudes interpolated on a log scale.
+void framePeaks (const std::vector<float>& x, double rate, int order, int hop, float minHz, float maxHz, int maxPeaks,
+                 std::vector<std::vector<Peak>>& frames, std::vector<float>& energy)
+{
+    const int N = 1 << order;
+    juce::dsp::FFT fft (order);
+    std::vector<float> win ((size_t) N), buf ((size_t) N * 2);
+    for (int i = 0; i < N; ++i) win[(size_t) i] = (float) (0.5 - 0.5 * std::cos (2.0 * pi * i / N));
+    const int kMin = std::max (2, (int) std::floor (minHz * N / rate)), kMax = std::min (N / 2 - 2, (int) std::ceil (maxHz * N / rate));
+    const int n = (int) x.size();
+    for (int start = -N / 2; start + N / 2 < n; start += hop)
+    {
+        std::fill (buf.begin(), buf.end(), 0.0f);
+        double e = 0;
+        for (int i = 0; i < N; ++i)
+        {
+            const int j = start + i;
+            if (j >= 0 && j < n) { buf[(size_t) i] = x[(size_t) j] * win[(size_t) i]; e += (double) x[(size_t) j] * x[(size_t) j]; }
+        }
+        fft.performFrequencyOnlyForwardTransform (buf.data(), true);
+        float fmax = 0;
+        for (int k = kMin; k <= kMax; ++k) fmax = std::max (fmax, buf[(size_t) k]);
+        std::vector<Peak> pk;
+        if (fmax > 1e-9f)
+        {
+            const float thr = fmax * 0.001f;   // -60 dB
+            for (int k = kMin; k <= kMax; ++k)
+            {
+                const float m = buf[(size_t) k];
+                if (m < thr || m <= buf[(size_t) k - 1] || m < buf[(size_t) k + 1]) continue;
+                const float a = std::log (buf[(size_t) k - 1] + 1e-12f), b = std::log (m + 1e-12f), c = std::log (buf[(size_t) k + 1] + 1e-12f);
+                const float den = a - 2 * b + c;
+                const float d = std::abs (den) > 1e-12f ? juce::jlimit (-0.5f, 0.5f, 0.5f * (a - c) / den) : 0.0f;
+                pk.push_back ({ (float) ((k + d) * rate / N), std::exp (b - 0.25f * (a - c) * d) });
+            }
+            if ((int) pk.size() > maxPeaks)
+            {
+                std::partial_sort (pk.begin(), pk.begin() + maxPeaks, pk.end(), [] (const Peak& p, const Peak& q) { return p.mag > q.mag; });
+                pk.resize ((size_t) maxPeaks);
+            }
+        }
+        frames.push_back (std::move (pk));
+        energy.push_back ((float) (e / N));
+    }
+}
+} // namespace
+
+std::vector<float> downsample (const float* x, int n, double sr, double& outRate)
+{
+    const int factor = std::max (1, (int) std::lround (sr / 11025.0));
+    outRate = sr / factor;
+    if (factor == 1) return std::vector<float> (x, x + n);
+    // Windowed-sinc low-pass at 0.45 of the new rate.
+    const int half = 16 * factor;
+    const double fc = 0.45 / factor;
+    std::vector<float> h ((size_t) (2 * half + 1));
+    double sum = 0;
+    for (int i = -half; i <= half; ++i)
+    {
+        const double s = i == 0 ? 2 * fc : std::sin (2 * pi * fc * i) / (pi * i);
+        const double w = 0.42 + 0.5 * std::cos (pi * i / half) + 0.08 * std::cos (2 * pi * i / half);   // Blackman
+        h[(size_t) (i + half)] = (float) (s * w); sum += s * w;
+    }
+    for (auto& v : h) v = (float) (v / sum);
+    const int m = n / factor;
+    std::vector<float> y ((size_t) m);
+    for (int o = 0; o < m; ++o)
+    {
+        const int c = o * factor;
+        float acc = 0;
+        const int a = std::max (-half, -c), b = std::min (half, n - 1 - c);
+        for (int i = a; i <= b; ++i) acc += h[(size_t) (i + half)] * x[c + i];
+        y[(size_t) o] = acc;
+    }
+    return y;
+}
+
+KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<float, 12>& bass, const KeyOptions& o)
+{
+    KeyResult r;
+    std::array<float, 12> c {};
+    float mf = 0, mb = 0;
+    for (int i = 0; i < 12; ++i) { mf = std::max (mf, full[(size_t) i]); mb = std::max (mb, bass[(size_t) i]); }
+    if (mf <= 0) return r;
+    for (int i = 0; i < 12; ++i)
+    {
+        r.full[(size_t) i] = full[(size_t) i] / mf;
+        r.bass[(size_t) i] = mb > 0 ? bass[(size_t) i] / mb : 0.0f;
+        c[(size_t) i] = r.full[(size_t) i] + o.bassWeight * r.bass[(size_t) i];
+    }
+    float mc = *std::max_element (c.begin(), c.end());
+    for (int i = 0; i < 12; ++i) r.chroma[(size_t) i] = c[(size_t) i] / mc;
+
+    if (o.profile == profLoops)
+    {
+        // Rotation-equivariant linear key model (multinomial logistic regression) on the full chroma, fitted on 513
+        // labelled Splice loops from packs the benchmark never uses (scripts/benchmark_list.py writes both lists).
+        // Plain correlation with a key profile can't tell a loop's home note from its fifth often enough; this learned
+        // what the home note looks like in short loops. Weights are per scale degree, tonic first.
+        static const float wMaj[12] = { 4.2403f, -2.2106f, 2.8318f, -1.4529f, 3.3718f, -2.3948f, -2.4340f, 3.4496f, -2.5780f, -0.1743f, -2.9027f, 0.2538f };
+        static const float wMin[12] = { 8.4627f, -5.9175f, 1.1846f, 5.7888f, -5.0184f, 3.9212f, -0.8810f, 10.4685f, -6.3653f, -7.8645f, 0.7654f, -4.5445f };
+        static const float bMaj = -0.7161f, bMin = 0.7161f;
+        float sum = 0; for (float v : r.full) sum += v;
+        float v[12];
+        for (int i = 0; i < 12; ++i) v[i] = r.full[(size_t) i] / std::max (1e-9f, sum) - 1.0f / 12.0f;
+        for (int k = 0; k < 12; ++k)
+        {
+            float a = bMaj, b = bMin;
+            for (int i = 0; i < 12; ++i) { a += wMaj[i] * v[(i + k) % 12]; b += wMin[i] * v[(i + k) % 12]; }
+            r.scores[(size_t) k] = a; r.scores[(size_t) k + 12] = b;
+        }
+    }
+    else if (o.profile == profMix)
+    {
+        // Sum of the EDM profiles and Temperley (they disagree in different places).
+        std::array<float, 24> s {};
+        for (int p : { profEdma, profBgate, profTemperley })
+        {
+            scoreKeys (r.chroma, p, s);
+            for (int k = 0; k < 24; ++k) r.scores[(size_t) k] += s[(size_t) k] / 3.0f;
+        }
+    }
+    else scoreKeys (r.chroma, o.profile, r.scores);
+
+    int best = 0;
+    for (int k = 1; k < 24; ++k) if (r.scores[(size_t) k] > r.scores[(size_t) best]) best = k;
+    if (o.profile == profLoops)
+    {
+        // The model is very good at the PAIR (a major key and its relative minor share every note) but, trained on
+        // mostly-minor loops, it almost never says major. Which one of the pair is home is settled by the Krumhansl
+        // profile (bias 0.1 towards minor, chosen on the training loops).
+        const int root = best % 12;
+        const int maj = best >= 12 ? (root + 3) % 12 : root, mnr = best >= 12 ? root : (root + 9) % 12;
+        const auto& K = profile (profKrumhansl);
+        float a[12], b[12];
+        for (int i = 0; i < 12; ++i) { a[i] = r.full[(size_t) ((i + maj) % 12)]; b[i] = r.full[(size_t) ((i + mnr) % 12)]; }
+        const int pick = pearson (a, K.maj, 12) > pearson (b, K.min, 12) + 0.1f ? maj : 12 + mnr;
+        if (pick != best) std::swap (r.scores[(size_t) pick], r.scores[(size_t) best]);
+        best = pick;
+    }
+    float second = -2;
+    for (int k = 0; k < 24; ++k) if (k != best) second = std::max (second, r.scores[(size_t) k]);
+    r.root = best % 12;
+    r.minor = best >= 12;
+    // Probabilities (softmax) for the key wheel; the loops model's scores are log-odds already, correlations are scaled.
+    {
+        const float scale = o.profile == profLoops ? 1.0f : 12.0f;
+        float mx = r.scores[(size_t) best] * scale, z = 0;
+        for (int k = 0; k < 24; ++k) { r.prob[(size_t) k] = std::exp (r.scores[(size_t) k] * scale - mx); z += r.prob[(size_t) k]; }
+        for (auto& p : r.prob) p /= z;
+    }
+    // Tonality: how far from flat the chroma is (a drum loop is nearly flat).
+    float mean = 0; for (float v : r.chroma) mean += v; mean /= 12.0f;
+    r.tonality = juce::jlimit (0.0f, 1.0f, (1.0f - mean) * 1.6f);
+    const int rel = r.minor ? 12 * 0 + (r.root + 3) % 12 : 12 + (r.root + 9) % 12;
+    r.confidence = juce::jlimit (0.0f, 1.0f, r.prob[(size_t) best] + r.prob[(size_t) rel]) * juce::jmin (1.0f, r.tonality * 1.5f);
+    (void) second;
+    return r;
+}
+
+KeyResult detectKey (const std::vector<float>& mono, double rate, const KeyOptions& o)
+{
+    KeyResult r;
+    if (mono.size() < (size_t) (rate * 0.5)) return r;
+    const int order = rate > 16000 ? 14 : 13;   // ~0.7 s frames (1.3 Hz bins)
+    std::vector<std::vector<Peak>> frames;
+    std::vector<float> energy;
+    framePeaks (mono, rate, order, (1 << order) / 4, o.minHz, o.maxHz, 60, frames, energy);
+    if (frames.empty()) return r;
+    const float emax = *std::max_element (energy.begin(), energy.end());
+    if (emax <= 1e-12f) return r;
+
+    // Tuning: weighted circular mean of every peak's offset from A440 equal temperament.
+    double tuning = 0.0;
+    if (o.tuning)
+    {
+        double sx = 0, sy = 0;
+        for (size_t f = 0; f < frames.size(); ++f)
+        {
+            if (energy[f] < emax * 1e-4f) continue;
+            for (auto& p : frames[f])
+            {
+                if (p.freq < 80.0f) continue;   // low bins are too coarse to say anything about tuning
+                const double cents = 1200.0 * std::log2 (p.freq / 440.0);
+                const double a = 2 * pi * cents / 100.0;
+                sx += p.mag * std::cos (a); sy += p.mag * std::sin (a);
+            }
+        }
+        if (sx * sx + sy * sy > 0) tuning = std::atan2 (sy, sx) / (2 * pi) * 100.0;
+    }
+    r.tuningCents = (float) tuning;
+    const double ref = 440.0 * std::pow (2.0, tuning / 1200.0);
+
+    std::array<double, 12> full {}, bass {}, start {}, end {}, lowest {};
+    std::array<double, 24> chords {};
+    const double hopSecs = (double) ((1 << order) / 4) / rate, startSecs = 1.3;
+    for (size_t f = 0; f < frames.size(); ++f)
+    {
+        if (energy[f] < emax * 1e-4f || frames[f].empty()) continue;   // silent frame
+        std::array<double, 12> fc {}, bc {};
+        float pmax = 0;
+        for (auto& p : frames[f]) pmax = std::max (pmax, p.mag);
+        // Harmonic suppression: the 3rd / 5th / 6th / 7th harmonics of a note land on its fifth and major third, which
+        // pulls the answer a fifth up (and minor towards major). A peak that sits on one of those harmonics of a lower
+        // peak counts much less.
+        auto& pk = frames[f];
+        std::sort (pk.begin(), pk.end(), [] (const Peak& a, const Peak& b) { return a.freq < b.freq; });
+        std::vector<float> hw (pk.size(), 1.0f);
+        if (o.harmonicCut < 1.0f)
+            for (size_t i = 0; i < pk.size(); ++i)
+                for (int h : { 3, 5, 6, 7, 9, 10 })
+                {
+                    const float target = pk[i].freq / (float) h;
+                    if (target < 30.0f) break;
+                    bool found = false;
+                    for (size_t j = 0; j < i && ! found; ++j)
+                        if (std::abs (pk[j].freq / target - 1.0f) < 0.012f && pk[j].mag >= o.harmonicRatio * pk[i].mag) found = true;
+                    if (found) { hw[i] = o.harmonicCut; break; }
+                }
+        for (size_t pi = 0; pi < pk.size(); ++pi)
+        {
+            const auto& p = pk[pi];
+            const double m = (o.compress ? std::sqrt (p.mag / pmax) : p.mag / pmax) * hw[pi];
+            for (int h = 1; h <= o.harmonics; ++h)
+            {
+                const double f0 = p.freq / h;
+                if (f0 < o.minHz) break;
+                const double semis = 12.0 * std::log2 (f0 / ref) + 9.0;   // C = 0
+                const double nearest = std::round (semis);
+                const double d = semis - nearest;
+                const double w = m * std::pow (0.6, h - 1) * std::pow (std::cos (pi * d), 2.0);
+                const int pc = ((int) nearest % 12 + 12) % 12;
+                fc[(size_t) pc] += w;
+                if (f0 <= o.bassMaxHz && h == 1) bc[(size_t) pc] += w;
+            }
+        }
+        // Each frame counts by its loudness (louder parts say more), but compressed so quiet sections still count.
+        const double fw = std::pow (energy[f] / emax, 0.25);
+        double mf = 0, mb = 0;
+        for (int i = 0; i < 12; ++i) { mf = std::max (mf, fc[(size_t) i]); mb = std::max (mb, bc[(size_t) i]); }
+        for (int i = 0; i < 12; ++i)
+        {
+            if (mf > 0) full[(size_t) i] += fw * fc[(size_t) i] / mf;
+            if (mb > 0) bass[(size_t) i] += fw * bc[(size_t) i] / mb;
+            if (mf > 0 && f * hopSecs < startSecs) start[(size_t) i] += fw * fc[(size_t) i] / mf;
+            if (mf > 0 && (frames.size() - 1 - f) * hopSecs < startSecs) end[(size_t) i] += fw * fc[(size_t) i] / mf;
+        }
+        if (mf > 0)
+        {
+            // Which triad this frame sounds most like (major 0..11, minor 12..23).
+            int bestChord = 0; double bestSim = -1;
+            for (int c = 0; c < 24; ++c)
+            {
+                const int r0 = c % 12, third = c < 12 ? 4 : 3;
+                const double in = fc[(size_t) r0] + fc[(size_t) ((r0 + third) % 12)] + fc[(size_t) ((r0 + 7) % 12)];
+                double tot = 0; for (double v : fc) tot += v;
+                const double sim = in / std::max (1e-9, tot) + 0.1 * fc[(size_t) r0] / mf;
+                if (sim > bestSim) { bestSim = sim; bestChord = c; }
+            }
+            chords[(size_t) bestChord] += fw;
+            // The lowest clear note.
+            for (auto& p : pk)
+                if (p.mag >= 0.15f * pmax && p.freq >= o.minHz)
+                {
+                    const int pc = ((int) std::round (12.0 * std::log2 (p.freq / ref) + 9.0) % 12 + 12) % 12;
+                    lowest[(size_t) pc] += fw;
+                    break;
+                }
+        }
+    }
+    std::array<float, 12> F {}, B {};
+    for (int i = 0; i < 12; ++i) { F[(size_t) i] = (float) full[(size_t) i]; B[(size_t) i] = (float) bass[(size_t) i]; }
+    r = keyFromChroma (F, B, o);
+    r.tuningCents = (float) tuning;
+    auto norm = [] (const std::array<double, 12>& a, std::array<float, 12>& out)
+    {
+        const double m = *std::max_element (a.begin(), a.end());
+        for (int i = 0; i < 12; ++i) out[(size_t) i] = m > 0 ? (float) (a[(size_t) i] / m) : 0.0f;
+    };
+    norm (start, r.start); norm (end, r.end); norm (lowest, r.lowest);
+    { const double m = *std::max_element (chords.begin(), chords.end()); for (int i = 0; i < 24; ++i) r.chords[(size_t) i] = m > 0 ? (float) (chords[(size_t) i] / m) : 0.0f; }
+    return r;
+}
+
+// ── Tempo ────────────────────────────────────────────────────────────────────
+namespace
+{
+// Onset strength: log-magnitude spectral flux, ~172 frames a second.
+std::vector<float> onsetEnvelope (const std::vector<float>& x, double rate, double& envRate)
+{
+    const int order = 10, N = 1 << order;
+    const int hop = std::max (1, (int) std::lround (rate / 172.0));
+    envRate = rate / hop;
+    juce::dsp::FFT fft (order);
+    std::vector<float> win ((size_t) N), buf ((size_t) N * 2), prev ((size_t) N / 2 + 1, 0.0f);
+    for (int i = 0; i < N; ++i) win[(size_t) i] = (float) (0.5 - 0.5 * std::cos (2.0 * pi * i / N));
+    const int n = (int) x.size();
+    std::vector<float> env;
+    const int kMax = std::min (N / 2, (int) (8000.0 * N / rate));
+    for (int start = -N / 2; start + N / 2 < n; start += hop)
+    {
+        std::fill (buf.begin(), buf.end(), 0.0f);
+        for (int i = 0; i < N; ++i)
+        {
+            const int j = start + i;
+            if (j >= 0 && j < n) buf[(size_t) i] = x[(size_t) j] * win[(size_t) i];
+        }
+        fft.performFrequencyOnlyForwardTransform (buf.data(), true);
+        double flux = 0;
+        for (int k = 1; k <= kMax; ++k)
+        {
+            const float l = std::log1p (1000.0f * buf[(size_t) k]);
+            const float d = l - prev[(size_t) k];
+            if (d > 0) flux += d;
+            prev[(size_t) k] = l;
+        }
+        env.push_back ((float) flux);
+    }
+    // Remove the slow trend (local mean over ~0.25 s), keep the rises.
+    const int w = std::max (1, (int) (0.125 * envRate));
+    std::vector<float> out (env.size());
+    double run = 0; int cnt = 0;
+    std::vector<double> cs (env.size() + 1, 0.0);
+    for (size_t i = 0; i < env.size(); ++i) cs[i + 1] = cs[i] + env[i];
+    for (size_t i = 0; i < env.size(); ++i)
+    {
+        const size_t a = i >= (size_t) w ? i - (size_t) w : 0, b = std::min (env.size(), i + (size_t) w + 1);
+        const double mean = (cs[b] - cs[a]) / (double) (b - a);
+        out[i] = (float) std::max (0.0, env[i] - mean);
+    }
+    (void) run; (void) cnt;
+    return out;
+}
+
+double interp (const std::vector<double>& a, double i)
+{
+    if (i < 0 || i >= (double) a.size() - 1) return 0.0;
+    const int k = (int) i; const double f = i - k;
+    return a[(size_t) k] * (1 - f) + a[(size_t) k + 1] * f;
+}
+} // namespace
+
+TempoResult detectTempo (const std::vector<float>& mono, double rate, const TempoOptions& o)
+{
+    TempoResult r;
+    if (mono.size() < (size_t) (rate * 1.5)) return r;
+    double envRate = 0;
+    auto env = onsetEnvelope (mono, rate, envRate);
+    const int n = (int) env.size();
+    const double duration = (double) mono.size() / rate;
+
+    // Autocorrelation up to 4 beats at the slowest tempo. A loop wraps around (circular), anything else doesn't.
+    const int maxLag = std::min (n - 1, (int) std::ceil (4.0 * 60.0 / o.minBpm * envRate) + 2);
+    if (maxLag < 8) return r;
+    std::vector<double> acf ((size_t) maxLag + 1, 0.0);
+    double e0 = 0; for (float v : env) e0 += (double) v * v;
+    if (e0 <= 1e-12) return r;
+    for (int L = 0; L <= maxLag; ++L)
+    {
+        double s = 0;
+        if (o.loopLength) for (int i = 0; i < n; ++i) s += (double) env[(size_t) i] * env[(size_t) ((i + L) % n)];
+        else { for (int i = 0; i + L < n; ++i) s += (double) env[(size_t) i] * env[(size_t) (i + L)]; s *= (double) n / (n - L); }
+        acf[(size_t) L] = s / e0;
+    }
+    // Comb: a tempo whose beat AND bar repeat scores higher. Sub-beats (1/2, 1/4) add a little.
+    auto comb = [&] (double bpm)
+    {
+        const double T = 60.0 / bpm * envRate;
+        double s = 0;
+        for (int k = 1; k <= 4; ++k) s += o.beatW[k - 1] * interp (acf, k * T);
+        s += o.halfW * interp (acf, T * 0.5);
+        return s;
+    };
+    auto prior = [&] (double bpm)
+    {
+        const double z = std::log2 (bpm / o.priorCentre) / o.priorOctaves;
+        return std::exp (-0.5 * z * z);
+    };
+    double best = 0, bestScore = -1e9, sumScore = 0; int cnt = 0;
+    for (double b = o.minBpm; b <= o.maxBpm + 1e-9; b += 0.05)
+    {
+        const double s = comb (b);
+        sumScore += s; ++cnt;
+        const double ps = s * prior (b);
+        if (ps > bestScore) { bestScore = ps; best = b; }
+    }
+    if (best <= 0) return r;
+    const double meanScore = sumScore / std::max (1, cnt);
+
+    // Half / double time: the song tempo settles it when one of them is within 4 % of it.
+    if (o.hostBpm > 0)
+        for (double m : { 0.5, 2.0, 2.0 / 3.0, 1.5 })
+        {
+            const double c = best * m;
+            if (std::abs (c / o.hostBpm - 1.0) < 0.04 && std::abs (best / o.hostBpm - 1.0) >= 0.04 && comb (c) > 0.6 * comb (best)) { best = c; break; }
+        }
+
+    // A loop: the tempo that fits a whole number of bars into its length, near what the audio says.
+    if (o.loopLength)
+    {
+        double lb = 0, ls = -1e9; int lbars = 0;
+        for (int bars : { 1, 2, 4, 8, 16, 32, 3, 6, 12 })
+        {
+            const double bpm = 240.0 * bars / duration;
+            if (bpm < o.minBpm || bpm > o.maxBpm) continue;
+            const double s = comb (bpm) * prior (bpm) * (bars == 3 || bars == 6 || bars == 12 ? 0.8 : 1.0);
+            if (s > ls) { ls = s; lb = bpm; lbars = bars; }
+        }
+        if (lb > 0 && ls > 0.5 * bestScore) { best = lb; r.bars = lbars; }
+    }
+    // A tempo in the file name wins if the audio agrees with it (or with half / double of it).
+    if (o.filenameBpm > 0)
+    {
+        const double f = o.filenameBpm;
+        bool agrees = false;
+        for (double m : { 1.0, 0.5, 2.0, 2.0 / 3.0, 1.5 })
+            if (std::abs (best / (f * m) - 1.0) < 0.03) agrees = true;
+        if (agrees || comb (f) > 0.5 * comb (best)) { best = f; r.fromFilename = true; r.bars = o.loopLength ? (int) std::lround (duration * f / 240.0) : 0; }
+    }
+    if (! r.fromFilename && r.bars == 0)
+    {
+        // Refine to 0.01 BPM, then snap to a whole number when it's close (nearly all music is).
+        double lo = best - 0.1, bestFine = best, bs = -1e9;
+        for (double b = lo; b <= best + 0.1; b += 0.01) { const double s = comb (b); if (s > bs) { bs = s; bestFine = b; } }
+        best = bestFine;
+        if (std::abs (best - std::round (best)) < 0.3) best = std::round (best);
+    }
+    else if (r.bars > 0 && ! r.fromFilename && std::abs (best - std::round (best)) < 0.05) best = std::round (best);
+
+    r.bpm = best;
+    const double peak = comb (best);
+    r.confidence = (float) juce::jlimit (0.0, 1.0, (peak - meanScore) / std::max (1e-9, std::abs (peak)) * 1.2);
+    return r;
+}
+
+double bpmFromFilename (const std::string& name)
+{
+    static const std::regex withBpm (R"((\d{2,3}(?:\.\d+)?)\s*-?\s*bpm)", std::regex::icase);
+    static const std::regex bare (R"((?:^|[_\-\s\(\[])(\d{2,3})(?=$|[_\-\s\)\]\.]))");
+    std::smatch m;
+    if (std::regex_search (name, m, withBpm))
+    {
+        const double v = std::stod (m[1].str());
+        if (v >= 60 && v <= 200) return v;
+    }
+    auto it = std::sregex_iterator (name.begin(), name.end(), bare);
+    for (; it != std::sregex_iterator(); ++it)
+    {
+        const double v = std::stod ((*it)[1].str());
+        if (v >= 60 && v <= 200) return v;
+    }
+    return 0.0;
+}
+
+bool keyFromFilename (const std::string& name, int& root, bool& minor)
+{
+    // "_Fm", "_F#m", "_Bbmin", "_C_Major", "_Ebmaj", "_A" (a lone note between separators = major)
+    static const std::regex re (R"((?:^|[_\-\s\(\[])([A-Ga-g])([#b]?)\s*(m|min|minor|maj|major|M)?(?=$|[_\-\s\)\]\.]))");
+    std::smatch m;
+    std::string last; int lr = -1; bool lm = false;
+    for (auto it = std::sregex_iterator (name.begin(), name.end(), re); it != std::sregex_iterator(); ++it)
+    {
+        const auto& mm = *it;
+        const char c = (char) std::toupper (mm[1].str()[0]);
+        static const int base[] = { 9, 11, 0, 2, 4, 5, 7 };   // A..G
+        int r = base[c - 'A'];
+        if (mm[2].str() == "#") r = (r + 1) % 12;
+        if (mm[2].str() == "b") r = (r + 11) % 12;
+        const auto q = mm[3].str();
+        lr = r; lm = (q == "m" || q == "min" || q == "minor");
+    }
+    if (lr < 0) return false;
+    root = lr; minor = lm;
+    return true;
+}
+} // namespace af

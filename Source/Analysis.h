@@ -1,0 +1,87 @@
+#pragma once
+// AutoFind: key + tempo detection. Pure maths on a mono buffer (no JUCE audio classes), so the same code runs on the
+// LEARN worker, on dropped files and in the benchmark. Not real-time: never call it on the audio thread.
+//
+// KEY: tuning-corrected pitch-class profile (chroma) from spectral peaks, with a separate bass chroma (the bass line
+// tells you the root far more often than the top line), correlated against EDM-tuned key profiles.
+// TEMPO: spectral-flux onset envelope -> autocorrelation -> comb over 60..200 BPM with a 70-180 prior; a dropped loop
+// also snaps to whole bars of its length, and a BPM in the file name wins if the audio agrees.
+#include <array>
+#include <string>
+#include <vector>
+
+namespace af
+{
+// profLoops (the default) is a linear key model fitted on 513 labelled Splice loops (see Analysis.cpp); the others are
+// the published key profiles, kept for the benchmark comparison.
+enum Profile { profLoops = 0, profEdma, profBgate, profTemperley, profKrumhansl, profShaath, profBraw, profMix, numProfiles };
+inline const char* profileName (int p)
+{
+    static const char* n[] = { "loops (AutoFind)", "edma", "bgate", "temperley", "krumhansl", "shaath", "braw", "edma+bgate+temperley" };
+    return n[p >= 0 && p < numProfiles ? p : 0];
+}
+
+struct KeyOptions
+{
+    int profile = profLoops;
+    int harmonics = 1;          // spectral peak counts towards f/h too (h = 1..harmonics)
+    float bassWeight = 0.5f;    // bass chroma (peaks under bassMaxHz) added on top of the full chroma
+    float bassMaxHz = 260.0f;
+    float minHz = 40.0f, maxHz = 4000.0f;
+    bool tuning = true;         // estimate tuning (A = 440 +- 50 cents) before folding to 12 notes
+    bool compress = true;       // sqrt of peak magnitudes (quieter notes count more)
+    float harmonicCut = 1.0f;   // a peak that sits on the 3rd / 5th / 6th / 7th harmonic of a lower peak counts this much (1 = off)
+    float harmonicRatio = 0.1f; // ... if that lower peak is at least this loud relative to it
+};
+
+struct KeyResult
+{
+    int root = -1;              // 0 = C .. 11 = B; -1 = not found
+    bool minor = false;
+    float confidence = 0.0f;    // 0..1: how sure (the winner + its relative, which shifts the same)
+    float tuningCents = 0.0f;
+    float tonality = 0.0f;      // 0 (noise / drums) .. 1 (clearly pitched)
+    std::array<float, 12> chroma {};   // 0..1, C first
+    std::array<float, 24> scores {};   // score per key: 0..11 major, 12..23 minor
+    std::array<float, 24> prob {};     // the same as probabilities (sum 1): the key wheel
+    std::array<float, 12> full {}, bass {};   // the two raw chromas (each 0..1) before they're combined
+    std::array<float, 12> start {}, end {}, lowest {};
+    std::array<float, 24> chords {};   // how long each triad sounds (major C..B, then minor C..B)
+      // chroma of the first / last ~1.3 s (a loop usually starts on its home chord)
+    bool valid() const { return root >= 0; }
+};
+
+struct TempoOptions
+{
+    double minBpm = 60.0, maxBpm = 200.0;
+    double priorCentre = 120.0, priorOctaves = 0.7;    // log-normal tempo prior: 70..180 all likely, 120 most
+    bool loopLength = false;    // the audio is a whole loop: snap to a whole number of bars of its length
+    double filenameBpm = 0.0;   // BPM found in the file name (0 = none)
+    double hostBpm = 0.0;       // the song tempo (0 = unknown): only used to settle half / double time
+    float beatW[4] = { 1.0f, 0.4f, 0.0f, 0.4f };     // comb: autocorrelation at 1, 2, 3, 4 beats ...
+    float halfW = 0.8f;                             // ... and at half a beat
+};
+
+struct TempoResult
+{
+    double bpm = 0.0;
+    float confidence = 0.0f;    // 0..1
+    int bars = 0;               // loopLength: whole bars at that tempo (0 = not a clean loop)
+    bool fromFilename = false;
+    bool valid() const { return bpm > 0.0; }
+};
+
+// Low-pass + decimate to ~11-12 kHz (an integer factor). Returns the new rate in outRate.
+std::vector<float> downsample (const float* x, int n, double sr, double& outRate);
+
+KeyResult detectKey (const std::vector<float>& mono, double rate, const KeyOptions& o = {});
+TempoResult detectTempo (const std::vector<float>& mono, double rate, const TempoOptions& o = {});
+
+// Key from a 12-bin chroma (also used by the live display while LEARN listens).
+KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<float, 12>& bass, const KeyOptions& o);
+
+// "Loop_128_Fm.wav" -> 128; "90bpm" -> 90; 0 when there's no believable tempo (60..200) in the name.
+double bpmFromFilename (const std::string& name);
+// "Pad_F#m_120" -> root 6, minor. Returns false if no key in the name.
+bool keyFromFilename (const std::string& name, int& root, bool& minor);
+} // namespace af
