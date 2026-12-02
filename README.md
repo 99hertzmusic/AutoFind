@@ -6,7 +6,7 @@ Key + tempo finder that moves audio into the song's key. Audio effect: VST3 and 
 - **Drop a sample** (WAV / AIFF / FLAC, or a Logic region via file promises): reads its key + tempo (file-name hints win when the audio agrees), and with the upgrade plays it in the song key at the song tempo (or half / double, whichever is closest), locked to the host bars, in place of the track input. DRAG WAV OUT exports it (also saved to `~/Music/99Hertz/AutoFind`).
 - **Song key:** picker (12 roots x major / minor), or LEARN SONG KEY from the side chain (upgrade). RELATIVE, NUDGE (+-12) and VOCAL (formant-keeping) options.
 
-Free vs upgrade lives in `Source/Features.h`. Licence product id `autofind` (not on the server allowlist yet).
+Free vs upgrade lives in `Source/Features.h`. Licence product id `autofind`.
 
 Copyright (c) 2026 99 Hertz Limited
 
@@ -20,7 +20,7 @@ Third-party parts:
 - **Signalsmith Stretch** 1.4.0 and **Signalsmith Linear** 0.6.4 (`ThirdParty/`), MIT licence (texts in each folder). Vendored unchanged.
 - **TweetNaCl** (`Source/Licence/tweetnacl.c`, `tweetnacl.h`), public domain.
 - **Barlow Condensed** and **Share Tech Mono** fonts (`Resources/Fonts/`), SIL Open Font License 1.1.
-- Key profiles used as benchmark baselines (EDMA, bgate, braw, Temperley, Krumhansl, Shaath) are the published numbers as listed in Essentia's `key.cpp`. The shipped key model is our own, fitted on Sam's Splice loops (labels only; no audio is in this repo).
+- Key profiles used as benchmark baselines (EDMA, bgate, braw, Temperley, Krumhansl, Shaath) are the published numbers as listed in Essentia's `key.cpp`. The shipped key model is our own, fitted on labelled loops (key labels only; no audio or file lists are in this repo).
 
 ## Building
 
