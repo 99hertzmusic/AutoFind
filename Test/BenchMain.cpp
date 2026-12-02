@@ -48,7 +48,7 @@ int main (int argc, char** argv)
             for (size_t i; (i = next++) < list.size();)
             {
                 const auto& e = list[i];
-                if (e.root < 0) continue;
+                if (e.root < 0 || e.minor < 0) continue;
                 std::vector<float> mono; double rate;
                 if (! bench::loadMono (juce::File (e.path), mono, rate)) continue;
                 double lr; auto low = af::downsample (mono.data(), (int) mono.size(), rate, lr);
@@ -60,6 +60,8 @@ int main (int argc, char** argv)
                 for (float v : k.end) l << "\t" << juce::String (v, 4);
                 for (float v : k.lowest) l << "\t" << juce::String (v, 4);
                 for (float v : k.chords) l << "\t" << juce::String (v, 4);
+                for (float v : k.roots) l << "\t" << juce::String (v, 4);
+                l << "\t" << juce::String ((double) mono.size() / rate, 2);
                 const std::lock_guard<std::mutex> g (m); out.add (l);
             }
         };
@@ -78,11 +80,12 @@ int main (int argc, char** argv)
     if (mode == "tempo") { tv = sweepTempoVariants(); kv.clear(); }
     else
     {
-        kv.push_back ({ "AutoFind 1.0 (audio only)", af::KeyOptions() });
+        kv.push_back ({ "AutoFind 1.0.1 (audio only)", af::KeyOptions() });
+        { af::KeyOptions o; o.profile = af::profLoopsV1; kv.push_back ({ "AutoFind 1.0.0 (audio only, before)", o }); }
         { af::KeyOptions o; o.profile = af::profEdma; kv.push_back ({ "baseline: same chroma + EDMA profile (Faraldo / Essentia)", o }); }
         { af::KeyOptions o; o.profile = af::profTemperley; kv.push_back ({ "baseline: same chroma + Temperley profile", o }); }
         { af::KeyOptions o; o.profile = af::profKrumhansl; kv.push_back ({ "baseline: same chroma + Krumhansl profile", o }); }
-        kv.push_back ({ "AutoFind 1.0 + key in the file name (drop mode)", af::KeyOptions(), true });
+        kv.push_back ({ "AutoFind 1.0.1 + key in the file name (drop mode)", af::KeyOptions(), true });
         tv.push_back ({ "audio only", af::TempoOptions(), false, false });
         tv.push_back ({ "audio + loop length", af::TempoOptions(), true, false });
         tv.push_back ({ "audio + loop length + file name", af::TempoOptions(), true, true });

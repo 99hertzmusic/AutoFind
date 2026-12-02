@@ -12,12 +12,12 @@
 
 namespace af
 {
-// profLoops (the default) is a linear key model fitted on 513 labelled Splice loops (see Analysis.cpp); the others are
+// profLoops (the default) is the small key network in KeyModel.h (1.0.1); profLoopsV1 the 1.0.0 linear model; the others are
 // the published key profiles, kept for the benchmark comparison.
-enum Profile { profLoops = 0, profEdma, profBgate, profTemperley, profKrumhansl, profShaath, profBraw, profMix, numProfiles };
+enum Profile { profLoops = 0, profEdma, profBgate, profTemperley, profKrumhansl, profShaath, profBraw, profMix, profLoopsV1, numProfiles };
 inline const char* profileName (int p)
 {
-    static const char* n[] = { "loops (AutoFind)", "edma", "bgate", "temperley", "krumhansl", "shaath", "braw", "edma+bgate+temperley" };
+    static const char* n[] = { "loops (AutoFind)", "edma", "bgate", "temperley", "krumhansl", "shaath", "braw", "edma+bgate+temperley", "loops v1.0 (linear)" };
     return n[p >= 0 && p < numProfiles ? p : 0];
 }
 
@@ -45,7 +45,7 @@ struct KeyResult
     std::array<float, 24> scores {};   // score per key: 0..11 major, 12..23 minor
     std::array<float, 24> prob {};     // the same as probabilities (sum 1): the key wheel
     std::array<float, 12> full {}, bass {};   // the two raw chromas (each 0..1) before they're combined
-    std::array<float, 12> start {}, end {}, lowest {};
+    std::array<float, 12> start {}, end {}, lowest {}, roots {};   // roots: bass notes (< 400 Hz) with harmonics given back to their fundamental
     std::array<float, 24> chords {};   // how long each triad sounds (major C..B, then minor C..B)
       // chroma of the first / last ~1.3 s (a loop usually starts on its home chord)
     bool valid() const { return root >= 0; }
@@ -78,7 +78,8 @@ KeyResult detectKey (const std::vector<float>& mono, double rate, const KeyOptio
 TempoResult detectTempo (const std::vector<float>& mono, double rate, const TempoOptions& o = {});
 
 // Key from a 12-bin chroma (also used by the live display while LEARN listens).
-KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<float, 12>& bass, const KeyOptions& o);
+KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<float, 12>& bass, const KeyOptions& o,
+                         const std::array<float, 12>& roots = {});
 
 // "Loop_128_Fm.wav" -> 128; "90bpm" -> 90; 0 when there's no believable tempo (60..200) in the name.
 double bpmFromFilename (const std::string& name);

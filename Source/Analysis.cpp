@@ -1,5 +1,6 @@
 // AutoFind: key + tempo detection (see Analysis.h).
 #include "Analysis.h"
+#include "KeyModel.h"
 #include <juce_dsp/juce_dsp.h>
 #include <algorithm>
 #include <cmath>
@@ -136,7 +137,8 @@ std::vector<float> downsample (const float* x, int n, double sr, double& outRate
     return y;
 }
 
-KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<float, 12>& bass, const KeyOptions& o)
+KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<float, 12>& bass, const KeyOptions& o,
+                         const std::array<float, 12>& roots)
 {
     KeyResult r;
     std::array<float, 12> c {};
@@ -154,7 +156,46 @@ KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<flo
 
     if (o.profile == profLoops)
     {
-        // Rotation-equivariant linear key model (multinomial logistic regression) on the full chroma, fitted on 513
+        // 1.0.1: five tiny networks (KeyModel.h) score each of the 24 keys from the full chroma + the bass-root chroma,
+        // rotated so the candidate home note comes first (so every key is judged the same way).
+        auto centred = [] (const std::array<float, 12>& a, int k, float* out)
+        {
+            float sum = 0; for (float v : a) sum += v;
+            const float d = sum > 0 ? sum : 1.0f;
+            float mean = 0;
+            for (int i = 0; i < 12; ++i) { out[i] = a[(size_t) ((i + k) % 12)] / d; mean += out[i]; }
+            mean /= 12.0f;
+            for (int i = 0; i < 12; ++i) out[i] -= mean;
+        };
+        std::array<float, 12> rt {};
+        float mr = 0; for (float v : roots) mr = std::max (mr, v);
+        for (int i = 0; i < 12; ++i) rt[(size_t) i] = mr > 0 ? roots[(size_t) i] / mr : 0.0f;
+        for (int k = 0; k < 12; ++k)
+        {
+            float x[keymodel::numIn];
+            centred (r.full, k, x); centred (rt, k, x + 12);
+            float sMaj = 0, sMin = 0;
+            for (int n = 0; n < keymodel::numNets; ++n)
+            {
+                const auto& N = keymodel::net (n);
+                float h[keymodel::numHidden];
+                for (int j = 0; j < keymodel::numHidden; ++j)
+                {
+                    float a = N.b1[j];
+                    for (int i = 0; i < keymodel::numIn; ++i) a += x[i] * N.w1[i][j];
+                    h[j] = std::max (0.0f, a);
+                }
+                float a0 = N.b2[0], a1 = N.b2[1];
+                for (int j = 0; j < keymodel::numHidden; ++j) { a0 += h[j] * N.w2[j][0]; a1 += h[j] * N.w2[j][1]; }
+                sMaj += a0; sMin += a1;
+            }
+            r.scores[(size_t) k] = sMaj / keymodel::numNets;
+            r.scores[(size_t) k + 12] = sMin / keymodel::numNets;
+        }
+    }
+    else if (o.profile == profLoopsV1)
+    {
+        // 1.0.0: rotation-equivariant linear key model (multinomial logistic regression) on the full chroma, fitted on 513
         // labelled Splice loops from packs the benchmark never uses (scripts/benchmark_list.py writes both lists).
         // Plain correlation with a key profile can't tell a loop's home note from its fifth often enough; this learned
         // what the home note looks like in short loops. Weights are per scale degree, tonic first.
@@ -187,6 +228,22 @@ KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<flo
     for (int k = 1; k < 24; ++k) if (r.scores[(size_t) k] > r.scores[(size_t) best]) best = k;
     if (o.profile == profLoops)
     {
+        // Pick the PAIR first (a major key and its relative minor share every note, and shift the same), then which of
+        // the two is home, with a small lean to major: the training loops are mostly minor (chosen on validation loops).
+        int bestPair = 0; float bp = -1e30f;
+        for (int k = 0; k < 12; ++k)
+        {
+            const float a = r.scores[(size_t) k], b = r.scores[(size_t) (12 + (k + 9) % 12)];
+            const float m = std::max (a, b), ps = m + std::log (std::exp (a - m) + std::exp (b - m));
+            if (ps > bp) { bp = ps; bestPair = k; }
+        }
+        const int mnr = 12 + (bestPair + 9) % 12;
+        const int pick = r.scores[(size_t) bestPair] + keymodel::majorBias > r.scores[(size_t) mnr] ? bestPair : mnr;
+        if (r.scores[(size_t) pick] < r.scores[(size_t) best]) std::swap (r.scores[(size_t) pick], r.scores[(size_t) best]);
+        best = pick;
+    }
+    else if (o.profile == profLoopsV1)
+    {
         // The model is very good at the PAIR (a major key and its relative minor share every note) but, trained on
         // mostly-minor loops, it almost never says major. Which one of the pair is home is settled by the Krumhansl
         // profile (bias 0.1 towards minor, chosen on the training loops).
@@ -205,7 +262,7 @@ KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<flo
     r.minor = best >= 12;
     // Probabilities (softmax) for the key wheel; the loops model's scores are log-odds already, correlations are scaled.
     {
-        const float scale = o.profile == profLoops ? 1.0f : 12.0f;
+        const float scale = (o.profile == profLoops || o.profile == profLoopsV1) ? 1.0f : 12.0f;
         float mx = r.scores[(size_t) best] * scale, z = 0;
         for (int k = 0; k < 24; ++k) { r.prob[(size_t) k] = std::exp (r.scores[(size_t) k] * scale - mx); z += r.prob[(size_t) k]; }
         for (auto& p : r.prob) p /= z;
@@ -252,7 +309,7 @@ KeyResult detectKey (const std::vector<float>& mono, double rate, const KeyOptio
     r.tuningCents = (float) tuning;
     const double ref = 440.0 * std::pow (2.0, tuning / 1200.0);
 
-    std::array<double, 12> full {}, bass {}, start {}, end {}, lowest {};
+    std::array<double, 12> full {}, bass {}, start {}, end {}, lowest {}, roots {};
     std::array<double, 24> chords {};
     const double hopSecs = (double) ((1 << order) / 4) / rate, startSecs = 1.3;
     for (size_t f = 0; f < frames.size(); ++f)
@@ -278,6 +335,23 @@ KeyResult detectKey (const std::vector<float>& mono, double rate, const KeyOptio
                         if (std::abs (pk[j].freq / target - 1.0f) < 0.012f && pk[j].mag >= o.harmonicRatio * pk[i].mag) found = true;
                     if (found) { hw[i] = o.harmonicCut; break; }
                 }
+        // Bass roots: a low peak that is the 2nd..6th harmonic of a lower peak counts for that lower note (a bass
+        // sound's upper harmonics would otherwise vote for its fifth and third).
+        std::array<double, 12> rc {};
+        for (size_t i = 0; i < pk.size() && pk[i].freq <= 400.0f; ++i)
+        {
+            if (pk[i].freq < o.minHz) continue;
+            float f0 = pk[i].freq;
+            for (size_t j = 0; j < i; ++j)
+            {
+                const float q = pk[i].freq / pk[j].freq;
+                const float h = std::round (q);
+                if (h >= 2.0f && h <= 6.0f && std::abs (q / h - 1.0f) < 0.012f && pk[j].mag >= 0.05f * pk[i].mag && pk[j].freq >= o.minHz) { f0 = pk[j].freq; break; }
+            }
+            const double semis = 12.0 * std::log2 (f0 / ref) + 9.0;
+            const double w = std::sqrt (pk[i].mag / pmax) * std::pow (std::cos (pi * (semis - std::round (semis))), 2.0);
+            rc[(size_t) (((int) std::round (semis) % 12 + 12) % 12)] += w;
+        }
         for (size_t pi = 0; pi < pk.size(); ++pi)
         {
             const auto& p = pk[pi];
@@ -298,9 +372,11 @@ KeyResult detectKey (const std::vector<float>& mono, double rate, const KeyOptio
         // Each frame counts by its loudness (louder parts say more), but compressed so quiet sections still count.
         const double fw = std::pow (energy[f] / emax, 0.25);
         double mf = 0, mb = 0;
-        for (int i = 0; i < 12; ++i) { mf = std::max (mf, fc[(size_t) i]); mb = std::max (mb, bc[(size_t) i]); }
+        double mr = 0;
+        for (int i = 0; i < 12; ++i) { mf = std::max (mf, fc[(size_t) i]); mb = std::max (mb, bc[(size_t) i]); mr = std::max (mr, rc[(size_t) i]); }
         for (int i = 0; i < 12; ++i)
         {
+            if (mr > 0) roots[(size_t) i] += fw * rc[(size_t) i] / mr;
             if (mf > 0) full[(size_t) i] += fw * fc[(size_t) i] / mf;
             if (mb > 0) bass[(size_t) i] += fw * bc[(size_t) i] / mb;
             if (mf > 0 && f * hopSecs < startSecs) start[(size_t) i] += fw * fc[(size_t) i] / mf;
@@ -331,14 +407,16 @@ KeyResult detectKey (const std::vector<float>& mono, double rate, const KeyOptio
     }
     std::array<float, 12> F {}, B {};
     for (int i = 0; i < 12; ++i) { F[(size_t) i] = (float) full[(size_t) i]; B[(size_t) i] = (float) bass[(size_t) i]; }
-    r = keyFromChroma (F, B, o);
+    std::array<float, 12> Rt {};
+    for (int i = 0; i < 12; ++i) Rt[(size_t) i] = (float) roots[(size_t) i];
+    r = keyFromChroma (F, B, o, Rt);
     r.tuningCents = (float) tuning;
     auto norm = [] (const std::array<double, 12>& a, std::array<float, 12>& out)
     {
         const double m = *std::max_element (a.begin(), a.end());
         for (int i = 0; i < 12; ++i) out[(size_t) i] = m > 0 ? (float) (a[(size_t) i] / m) : 0.0f;
     };
-    norm (start, r.start); norm (end, r.end); norm (lowest, r.lowest);
+    norm (start, r.start); norm (end, r.end); norm (lowest, r.lowest); norm (roots, r.roots);
     { const double m = *std::max_element (chords.begin(), chords.end()); for (int i = 0; i < 24; ++i) r.chords[(size_t) i] = m > 0 ? (float) (chords[(size_t) i] / m) : 0.0f; }
     return r;
 }
@@ -497,7 +575,7 @@ TempoResult detectTempo (const std::vector<float>& mono, double rate, const Temp
 double bpmFromFilename (const std::string& name)
 {
     static const std::regex withBpm (R"((\d{2,3}(?:\.\d+)?)\s*-?\s*bpm)", std::regex::icase);
-    static const std::regex bare (R"((?:^|[_\-\s\(\[])(\d{2,3})(?=$|[_\-\s\)\]\.]))");
+    static const std::regex bare (R"((?:^|[_\-\s\(\[,])(\d{2,3})(?=$|[_\-\s\)\]\.,]))");
     std::smatch m;
     if (std::regex_search (name, m, withBpm))
     {
@@ -516,7 +594,7 @@ double bpmFromFilename (const std::string& name)
 bool keyFromFilename (const std::string& name, int& root, bool& minor)
 {
     // "_Fm", "_F#m", "_Bbmin", "_C_Major", "_Ebmaj", "_A" (a lone note between separators = major)
-    static const std::regex re (R"((?:^|[_\-\s\(\[])([A-Ga-g])([#b]?)\s*(m|min|minor|maj|major|M)?(?=$|[_\-\s\)\]\.]))");
+    static const std::regex re (R"((?:^|[_\-\s\(\[,])([A-Ga-g])([#b]?)\s*(m|min|minor|maj|major|M)?(?=$|[_\-\s\)\]\.,]))", std::regex::icase);
     std::smatch m;
     std::string last; int lr = -1; bool lm = false;
     for (auto it = std::sregex_iterator (name.begin(), name.end(), re); it != std::sregex_iterator(); ++it)
@@ -526,8 +604,9 @@ bool keyFromFilename (const std::string& name, int& root, bool& minor)
         static const int base[] = { 9, 11, 0, 2, 4, 5, 7 };   // A..G
         int r = base[c - 'A'];
         if (mm[2].str() == "#") r = (r + 1) % 12;
-        if (mm[2].str() == "b") r = (r + 11) % 12;
-        const auto q = mm[3].str();
+        if (mm[2].str() == "b" || mm[2].str() == "B") r = (r + 11) % 12;
+        auto q = mm[3].str();
+        if (q != "M") for (auto& ch : q) ch = (char) std::tolower (ch);   // "M" alone = major; "MIN" / "Min" = minor
         lr = r; lm = (q == "m" || q == "min" || q == "minor");
     }
     if (lr < 0) return false;

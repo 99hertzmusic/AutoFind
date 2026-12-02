@@ -815,11 +815,12 @@ int main (int argc, char** argv)
         const juce::File out { juce::String (argv[3]) };
         out.createDirectory();
         std::vector<bench::KeyVariant> kv;
-        kv.push_back ({ "AutoFind 1.0 (audio only)", af::KeyOptions() });
+        kv.push_back ({ "AutoFind 1.0.1 (audio only)", af::KeyOptions() });
+        { af::KeyOptions o; o.profile = af::profLoopsV1; kv.push_back ({ "AutoFind 1.0.0 (audio only, before)", o }); }
         { af::KeyOptions o; o.profile = af::profEdma; kv.push_back ({ "baseline: same chroma + EDMA profile (Faraldo et al. / Essentia)", o }); }
         { af::KeyOptions o; o.profile = af::profTemperley; kv.push_back ({ "baseline: same chroma + Temperley profile", o }); }
         { af::KeyOptions o; o.profile = af::profKrumhansl; kv.push_back ({ "baseline: same chroma + Krumhansl profile", o }); }
-        kv.push_back ({ "AutoFind 1.0 + key in the file name (drop mode)", af::KeyOptions(), true });
+        kv.push_back ({ "AutoFind 1.0.1 + key in the file name (drop mode)", af::KeyOptions(), true });
         std::vector<bench::TempoVariant> tv;
         tv.push_back ({ "audio only (LEARN on a track)", af::TempoOptions(), false, false });
         tv.push_back ({ "audio + loop length (dropped loop)", af::TempoOptions(), true, false });
