@@ -3,6 +3,7 @@
 //   AutoFindTest ui <outdir>                    UI snapshots only
 //   AutoFindTest bench <list.tsv> <outdir>      detection benchmark (Splice library list from scripts/benchmark_list.py)
 //   AutoFindTest abrender <outdir> <vocal> <piano> <drums> <loop124> <loop90>   A/B renders for listening
+//   AutoFindTest drop <in.wav> <songRoot> <minor> <songBpm> <outdir>   a dropped file through the real path + DRAG WAV OUT
 //   AutoFindTest licstatus                      what this computer's saved licence unlocks (read-only)
 // Covers: key + tempo detection on synthetic signals, file-name hints, the shift maths, live shift (latency, pitch,
 // clicks), dropped-sample playback (key, tempo, bar sync), export, state, the free / upgrade gate, no allocations
@@ -1005,6 +1006,42 @@ int main (int argc, char** argv)
     {
         juce::StringArray files; for (int i = 3; i < argc; ++i) files.add (juce::String::fromUTF8 (argv[i]));
         return abRender (juce::File (juce::String::fromUTF8 (argv[2])), files);
+    }
+    if (mode == "drop" && argc > 6)
+    {
+        // Website demos through the real drop path: load the file, set the song key + tempo, render, DRAG WAV OUT.
+        //   AutoFindTest drop <in.wav> <songRoot 0-11> <minor 0|1> <songBpm> <outFolder>
+        const juce::File in (juce::String::fromUTF8 (argv[2]));
+        double fs = 44100; { auto b = readWav (in, fs); if (b.getNumSamples() == 0) { std::printf ("can't read %s\n", argv[2]); return 1; } }
+        SR = fs;
+        auto p = makeProc (hz::LicenceInfo::pro, fs);
+        p->setSongKey (juce::String (argv[3]).getIntValue(), juce::String (argv[4]).getIntValue() != 0);
+        TestPlayHead ph; ph.bpm = juce::String (argv[5]).getDoubleValue();
+        run (*p, Buf (2, BS), BS, &ph);
+        juce::String err;
+        if (! p->loadSample (in, err)) { std::printf ("load failed: %s\n", err.toRawUTF8()); return 1; }
+        p->renderNowForTest();
+        auto s = p->getSample(); auto l = p->getLoop();
+        if (s == nullptr || l == nullptr) { std::printf ("no render\n"); return 1; }
+        std::printf ("%s: %s%s, %.2f BPM, %d bars, kind %d -> %s, %.2f BPM (song %.2f), %+g st\n", in.getFileName().toRawUTF8(),
+                     keymath::keyName (s->root, s->minor).toRawUTF8(), s->keyFromName ? " (file name)" : "", s->bpm, s->bars, s->kind,
+                     keymath::keyName (l->targetRoot, l->targetMinor).toRawUTF8(), l->playBpm, l->hostBpm, (double) l->semis);
+        auto f = p->exportLoop (err, juce::File (juce::String::fromUTF8 (argv[6])));
+        if (! f.existsAsFile()) { std::printf ("export failed: %s\n", err.toRawUTF8()); return 1; }
+        {   // the loop as it plays (float, two loops, unclipped) for the website A/B players
+            Buf two (l->audio.getNumChannels(), l->audio.getNumSamples() * 2);
+            for (int c = 0; c < two.getNumChannels(); ++c)
+                for (int k = 0; k < 2; ++k) two.copyFrom (c, k * l->audio.getNumSamples(), l->audio, c, 0, l->audio.getNumSamples());
+            auto ff = f.getParentDirectory().getChildFile ("as-played-float.wav"); ff.deleteFile();
+            std::unique_ptr<juce::OutputStream> os (ff.createOutputStream());
+            juce::WavAudioFormat wav;
+            if (auto w = wav.createWriterFor (os, juce::AudioFormatWriterOptions().withSampleRate (l->rate).withNumChannels (two.getNumChannels())
+                                                      .withBitsPerSample (32).withSampleFormat (juce::AudioFormatWriterOptions::SampleFormat::floatingPoint)))
+                w->writeFromAudioSampleBuffer (two, 0, two.getNumSamples());
+        }
+        std::printf ("%s\nloop peak %.3f (%.2f dBFS)\n", f.getFullPathName().toRawUTF8(), (double) l->audio.getMagnitude (0, l->audio.getNumSamples()),
+                     (double) juce::Decibels::gainToDecibels (l->audio.getMagnitude (0, l->audio.getNumSamples())));
+        return 0;
     }
     if (mode == "licstatus")
     {
