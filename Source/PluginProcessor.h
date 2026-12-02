@@ -69,8 +69,16 @@ public:
         std::array<float, 12> chroma {};
         std::array<float, 24> prob {};
         bool manual = false;                        // set by hand (the key menu)
+        // TWO GUESSES: the runner-up from another key pair, and how sure each one is (0..1).
+        int altRoot = -1; bool altMinor = false; float pairSure = 0.0f, altSure = 0.0f;
+        bool close() const { return altRoot >= 0 && altSure >= 0.5f * pairSure; }   // worth checking the other one
+        // A HIT (drums / one-shot): root is then the hit's note (pitch class), not a key.
+        bool isHit = false; double hitMidi = -1.0; float hitClarity = 0.0f;
+        juce::String why;                           // how the audio was judged (tests + tooltip)
         bool valid() const { return root >= 0; }
     };
+    // Material decided from the audio: tonal music gets a key; hits (drums, one-shots) get a note.
+    static juce::String hitWord (const juce::String& name);   // "CLAP" / "KICK" / ... from a name, else "HIT"
     enum Target { trackTarget = 0, songTarget = 1 };
     Found getFound (int target) const;      // the key in use (track) / last learned (song)
     Found getListening (int target) const;  // the newest analysis while LEARN listens (the screen follows it)
@@ -107,6 +115,9 @@ public:
         bool keyFromName = false, keyManual = false;
         int detectedRoot = -1; bool detectedMinor = false;
         double bpm = 0.0; int bars = 1; bool bpmFromName = false; float bpmConfidence = 0.0f;
+        int kind = 0;                               // af::Material: 0 tonal, 1 one-shot, 2 drum loop
+        double hitMidi = -1.0;                      // one-shot / drum loop: the hit's pitch
+        int altRoot = -1; bool altMinor = false; float pairSure = 0.0f, altSure = 0.0f;
         std::array<float, 24> prob {};
         std::vector<float> wave;                    // 400 peak values for the screen
     };
@@ -115,6 +126,7 @@ public:
         using Ptr = juce::ReferenceCountedObjectPtr<Loop>;
         juce::AudioBuffer<float> audio;             // one loop at the song tempo + key
         double hostBpm = 120.0, rate = 44100.0; int bars = 1; float semis = 0.0f;
+        bool oneShot = false;                       // a pitched one-shot (no loop, no playback in place of the track)
         double playBpm = 120.0;                     // what it plays at: the song tempo, or half / double it (closest to the sample's own)
         double beats = 4.0;                         // song beats per loop
         int targetRoot = -1; bool targetMinor = false;
@@ -160,7 +172,8 @@ private:
 
     std::atomic<float>* pSongRoot = nullptr; std::atomic<float>* pSongMode = nullptr; std::atomic<float>* pShift = nullptr;
     std::atomic<float>* pNudge = nullptr; std::atomic<float>* pRelative = nullptr; std::atomic<float>* pVoice = nullptr;
-    std::atomic<float>* pPlay = nullptr;
+    std::atomic<float>* pPlay = nullptr; std::atomic<float>* pAnyNote = nullptr;
+    keymath::ShiftPlan samplePlan (const Sample& s) const;
 
     double sr = 44100.0;
     int maxBlock = 512, numCh = 2;
@@ -170,7 +183,7 @@ private:
     std::array<Found, 2> found;
     Found heardTrack;                             // what LEARN heard (the menu can put it back)
     std::array<Found, 2> listening;
-    std::atomic<int> trackRootA { -1 }; std::atomic<bool> trackMinorA { false };
+    std::atomic<int> trackRootA { -1 }; std::atomic<bool> trackMinorA { false }, trackHitA { false };
     std::atomic<bool> songSet { false };
     bool settingState = false;
 

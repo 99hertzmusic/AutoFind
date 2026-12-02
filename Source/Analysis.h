@@ -7,6 +7,7 @@
 // TEMPO: spectral-flux onset envelope -> autocorrelation -> comb over 60..200 BPM with a 70-180 prior; a dropped loop
 // also snaps to whole bars of its length, and a BPM in the file name wins if the audio agrees.
 #include <array>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,9 @@ struct KeyResult
     std::array<float, 12> chroma {};   // 0..1, C first
     std::array<float, 24> scores {};   // score per key: 0..11 major, 12..23 minor
     std::array<float, 24> prob {};     // the same as probabilities (sum 1): the key wheel
+    // TWO GUESSES: the runner-up is the best key from ANOTHER pair (a key and its relative minor count as one).
+    int altRoot = -1; bool altMinor = false;
+    float pairSure = 0.0f, altSure = 0.0f;   // probability of each guess's pair
     std::array<float, 12> full {}, bass {};   // the two raw chromas (each 0..1) before they're combined
     std::array<float, 12> start {}, end {}, lowest {}, roots {};   // roots: bass notes (< 400 Hz) with harmonics given back to their fundamental
     std::array<float, 24> chords {};   // how long each triad sounds (major C..B, then minor C..B)
@@ -76,6 +80,27 @@ std::vector<float> downsample (const float* x, int n, double sr, double& outRate
 
 KeyResult detectKey (const std::vector<float>& mono, double rate, const KeyOptions& o = {});
 TempoResult detectTempo (const std::vector<float>& mono, double rate, const TempoOptions& o = {});
+
+// ── Hits (one-shots, drums) ─────────────────────────────────────────────────
+// A drum hit has a pitch, not a key: the body of a kick / tom / 808 / clap after its click.
+struct HitOptions { double skipMs = 30.0, maxBodyMs = 900.0, minHz = 28.0, maxHz = 700.0; int harmonics = 6; float flatten = 1.0f; };   // flatten 0..1: how much the quiet tail counts as much as the loud start
+struct HitResult
+{
+    double midi = -1.0;       // e.g. 37.2 = a little above C#2; -1 = no pitch
+    float clarity = 0.0f;     // 0..1: how clearly pitched the body is
+    double hz() const { return midi < 0 ? 0.0 : 440.0 * std::pow (2.0, (midi - 69.0) / 12.0); }
+    int pitchClass() const { return midi < 0 ? -1 : ((int) std::lround (midi) % 12 + 12) % 12; }
+    bool valid() const { return midi >= 0; }
+};
+HitResult detectHitPitch (const std::vector<float>& mono, double rate, const HitOptions& o = {});
+
+// What kind of audio this is: a single hit (one-shot), a drum loop, or tonal music (a key makes sense).
+enum class Material { tonal = 0, oneShot, drumLoop };
+struct MaterialInfo { Material kind = Material::tonal; float percussive = 0.0f, hitShare = 0.0f, hitAgreement = 0.0f; int strongNotes = 0; double onsetsPerSecond = 0.0; double seconds = 0.0; };
+// key = detectKey's result for the same audio (its chroma says how many notes are really there).
+MaterialInfo classifyMaterial (const std::vector<float>& mono, double rate, const KeyResult& key, float drumShare = 0.55f);
+// A drum loop's pitch: the pitch of its most prominent pitched hits (usually the kick).
+HitResult detectLoopHitPitch (const std::vector<float>& mono, double rate);
 
 // Key from a 12-bin chroma (also used by the live display while LEARN listens).
 KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<float, 12>& bass, const KeyOptions& o,

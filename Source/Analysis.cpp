@@ -270,6 +270,20 @@ KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<flo
     // Tonality: how far from flat the chroma is (a drum loop is nearly flat).
     float mean = 0; for (float v : r.chroma) mean += v; mean /= 12.0f;
     r.tonality = juce::jlimit (0.0f, 1.0f, (1.0f - mean) * 1.6f);
+    // Two guesses: the probability of each pair (major k + its relative minor), the runner-up pair, and which of its two keys.
+    {
+        auto pairOf = [] (int key) { return key < 12 ? key : (key - 12 + 3) % 12; };   // the major root of the pair
+        std::array<float, 12> pp {};
+        for (int k = 0; k < 24; ++k) pp[(size_t) pairOf (k)] += r.prob[(size_t) k];
+        const int bp = pairOf (best);
+        int ap = -1;
+        for (int k = 0; k < 12; ++k) if (k != bp && (ap < 0 || pp[(size_t) k] > pp[(size_t) ap])) ap = k;
+        r.pairSure = pp[(size_t) bp]; r.altSure = pp[(size_t) ap];
+        const float lean = o.profile == profLoops ? keymodel::majorBias : 0.0f;
+        const int am = 12 + (ap + 9) % 12;
+        if (r.scores[(size_t) ap] + lean > r.scores[(size_t) am]) { r.altRoot = ap; r.altMinor = false; }
+        else { r.altRoot = (ap + 9) % 12; r.altMinor = true; }
+    }
     const int rel = r.minor ? 12 * 0 + (r.root + 3) % 12 : 12 + (r.root + 9) % 12;
     r.confidence = juce::jlimit (0.0f, 1.0f, r.prob[(size_t) best] + r.prob[(size_t) rel]) * juce::jmin (1.0f, r.tonality * 1.5f);
     (void) second;
@@ -453,7 +467,7 @@ std::vector<float> onsetEnvelope (const std::vector<float>& x, double rate, doub
             if (d > 0) flux += d;
             prev[(size_t) k] = l;
         }
-        env.push_back ((float) flux);
+        env.push_back (env.empty() ? 0.0f : (float) flux);   // the first frame has nothing before it
     }
     // Remove the slow trend (local mean over ~0.25 s), keep the rises.
     const int w = std::max (1, (int) (0.125 * envRate));
@@ -569,6 +583,213 @@ TempoResult detectTempo (const std::vector<float>& mono, double rate, const Temp
     r.bpm = best;
     const double peak = comb (best);
     r.confidence = (float) juce::jlimit (0.0, 1.0, (peak - meanScore) / std::max (1e-9, std::abs (peak)) * 1.2);
+    return r;
+}
+
+// ── Hits ─────────────────────────────────────────────────────────────────────
+HitResult detectHitPitch (const std::vector<float>& x, double rate, const HitOptions& o)
+{
+    HitResult r;
+    const int n = (int) x.size();
+    if (n < (int) (rate * 0.05)) return r;
+    // Envelope peak = the hit; the body runs from just after the click until it has died away (-45 dB).
+    int ip = 0; float pk = 0;
+    for (int i = 0; i < n; ++i) if (std::abs (x[(size_t) i]) > pk) { pk = std::abs (x[(size_t) i]); ip = i; }
+    if (pk <= 1e-6f) return r;
+    const int smooth = std::max (1, (int) (rate * 0.005));
+    int end = ip;
+    {
+        double acc = 0; int last = ip;
+        for (int i = ip; i < n; ++i)
+        {
+            acc += std::abs (x[(size_t) i]);
+            if (i - ip >= smooth) acc -= std::abs (x[(size_t) (i - smooth)]);
+            if (acc / smooth > pk * 0.0056) last = i;   // -45 dB
+        }
+        end = last;
+    }
+    const int start = std::min (end, ip + (int) (rate * o.skipMs / 1000.0));
+    const int len = std::min (end - start, (int) (rate * o.maxBodyMs / 1000.0));
+    if (len < (int) (rate * 0.03)) return r;
+    // One long, finely-resolved spectrum of the body (Tukey window, zero padded to ~0.3 Hz bins).
+    int order = 12;
+    while ((1 << order) < len * 4 || (rate / (1 << order)) > 0.35) ++order;
+    order = std::min (order, 18);
+    const int N = 1 << order;
+    juce::dsp::FFT fft (order);
+    std::vector<float> buf ((size_t) N * 2, 0.0f);
+    const int taper = std::max (1, len / 10);
+    for (int i = 0; i < len; ++i)
+    {
+        float w = 1.0f;
+        if (i < taper) w = 0.5f - 0.5f * (float) std::cos (pi * i / taper);
+        else if (i > len - taper) w = 0.5f - 0.5f * (float) std::cos (pi * (len - i) / taper);
+        buf[(size_t) i] = x[(size_t) (start + i)] * w;
+    }
+    if (o.flatten > 0.0f)
+    {
+        // Even out the decay (divide by the 20 ms envelope, partly): the settled tail is the note people hear.
+        const int ew = std::max (1, (int) (rate * 0.02));
+        std::vector<float> env ((size_t) len);
+        double acc = 0;
+        for (int i = 0; i < len + ew; ++i)
+        {
+            if (i < len) acc += (double) buf[(size_t) i] * buf[(size_t) i];
+            if (i - 2 * ew >= 0 && i - 2 * ew < len) acc -= (double) buf[(size_t) (i - 2 * ew)] * buf[(size_t) (i - 2 * ew)];
+            if (i - ew >= 0 && i - ew < len) env[(size_t) (i - ew)] = (float) std::sqrt (std::max (0.0, acc) / (2 * ew));
+        }
+        float emax = 1e-9f; for (float v : env) emax = std::max (emax, v);
+        for (int i = 0; i < len; ++i) buf[(size_t) i] *= std::pow (emax / std::max (env[(size_t) i], emax * 1e-3f), o.flatten);
+    }
+    fft.performFrequencyOnlyForwardTransform (buf.data(), true);
+    const double bin = rate / N;
+    auto magAt = [&] (double f)
+    {
+        const double k = f / bin;
+        const int k0 = (int) k;
+        if (k0 < 1 || k0 + 1 >= N / 2) return 0.0;
+        const double a = std::max (buf[(size_t) k0], buf[(size_t) k0 + 1]);
+        return std::max (a, (double) std::max (buf[(size_t) k0 - 1], buf[(size_t) k0 + 2]) * 0.5);
+    };
+    // Harmonic sum over a fine log grid (1/16 semitone); low harmonics count most.
+    double best = -1, bestF = 0, sum = 0; int cnt = 0;
+    const double maxF = std::min (o.maxHz, rate * 0.45 / 2);
+    for (double m = 12.0 * std::log2 (o.minHz / 440.0) + 69.0; ; m += 1.0 / 16.0)
+    {
+        const double f = 440.0 * std::pow (2.0, (m - 69.0) / 12.0);
+        if (f > maxF) break;
+        double s = 0;
+        for (int h = 1; h <= o.harmonics; ++h) { if (f * h > rate * 0.45) break; s += magAt (f * h) * std::pow (0.6, h - 1); }
+        sum += s; ++cnt;
+        if (s > best) { best = s; bestF = f; }
+    }
+    if (best <= 0) return r;
+    // Refine on the actual spectral peak near the winner (parabolic, on magnitudes).
+    {
+        const int kc = (int) std::lround (bestF / bin);
+        const int w = std::max (2, (int) std::lround (bestF * 0.03 / bin));
+        int kb = kc;
+        for (int k = std::max (1, kc - w); k <= std::min (N / 2 - 2, kc + w); ++k) if (buf[(size_t) k] > buf[(size_t) kb]) kb = k;
+        const double a = buf[(size_t) kb - 1], b = buf[(size_t) kb], c = buf[(size_t) kb + 1];
+        const double den = a - 2 * b + c;
+        const double d = std::abs (den) > 1e-12 ? juce::jlimit (-0.5, 0.5, 0.5 * (a - c) / den) : 0.0;
+        if (b > 0) bestF = (kb + d) * bin;
+    }
+    r.midi = 69.0 + 12.0 * std::log2 (bestF / 440.0);
+    r.clarity = (float) juce::jlimit (0.0, 1.0, (best / std::max (1e-12, sum / std::max (1, cnt)) - 1.0) / 8.0);
+    return r;
+}
+
+HitResult detectLoopHitPitch (const std::vector<float>& x, double rate);
+
+// Share of the energy that is percussive: harmonic / percussive split by median filters on the spectrogram
+// (sustained partials are smooth across time, hits are smooth across frequency).
+static float percussiveShare (const std::vector<float>& x, double rate)
+{
+    const int order = 10, N = 1 << order, hop = N / 4, bins = N / 2;
+    const int frames = (int) x.size() / hop - 3;
+    if (frames < 20) return 0.0f;
+    const int F = std::min (frames, (int) (25.0 * rate / hop));   // at most 25 s
+    juce::dsp::FFT fft (order);
+    std::vector<float> win ((size_t) N), buf ((size_t) N * 2);
+    for (int i = 0; i < N; ++i) win[(size_t) i] = (float) (0.5 - 0.5 * std::cos (2.0 * pi * i / N));
+    std::vector<float> S ((size_t) F * bins);
+    for (int f = 0; f < F; ++f)
+    {
+        std::fill (buf.begin(), buf.end(), 0.0f);
+        for (int i = 0; i < N && f * hop + i < (int) x.size(); ++i) buf[(size_t) i] = x[(size_t) (f * hop + i)] * win[(size_t) i];
+        fft.performFrequencyOnlyForwardTransform (buf.data(), true);
+        std::copy (buf.begin(), buf.begin() + bins, S.begin() + (size_t) f * bins);
+    }
+    const int kh = 8, kp = 8;
+    std::vector<float> tmp (17);
+    double pE = 0, tE = 0;
+    for (int f = 0; f < F; ++f)
+        for (int b = 1; b < bins; ++b)
+        {
+            int n = 0;
+            for (int d = -kh; d <= kh; ++d) { const int ff = std::clamp (f + d, 0, F - 1); tmp[(size_t) n++] = S[(size_t) ff * bins + b]; }
+            std::nth_element (tmp.begin(), tmp.begin() + n / 2, tmp.begin() + n);
+            const double H = tmp[(size_t) (n / 2)];
+            n = 0;
+            for (int d = -kp; d <= kp; ++d) { const int bb = std::clamp (b + d, 1, bins - 1); tmp[(size_t) n++] = S[(size_t) f * bins + bb]; }
+            std::nth_element (tmp.begin(), tmp.begin() + n / 2, tmp.begin() + n);
+            const double P = tmp[(size_t) (n / 2)];
+            const double X = S[(size_t) f * bins + b];
+            const double e = X * X;
+            tE += e;
+            if (H * H + P * P > 0) pE += e * (P * P) / (H * H + P * P);
+        }
+    return tE > 0 ? (float) (pE / tE) : 0.0f;
+}
+
+MaterialInfo classifyMaterial (const std::vector<float>& x, double rate, const KeyResult& key, float drumShare)
+{
+    MaterialInfo m;
+    m.seconds = x.size() / rate;
+    if (x.empty()) return m;
+    for (float v : key.chroma) if (v >= 0.6f) ++m.strongNotes;
+    double envRate = 0;
+    const auto env = onsetEnvelope (x, rate, envRate);
+    double mx = 0; for (float v : env) mx = std::max (mx, (double) v);
+    int onsets = 0;
+    for (size_t i = 1; i + 1 < env.size(); ++i)
+        if (env[i] > 0.3 * mx && env[i] >= env[i - 1] && env[i] > env[i + 1]) ++onsets;
+    m.onsetsPerSecond = onsets / std::max (0.1, m.seconds);
+    m.percussive = m.hitShare = percussiveShare (x, rate);
+    // Attacks: the loudness (10 ms steps) jumps by 2x within 30 ms to at least a quarter of the loudest point.
+    int attacks = 0;
+    {
+        const int w = std::max (1, (int) (rate * 0.01));
+        std::vector<double> e (x.size() / (size_t) w + 1, 0.0);
+        for (size_t i = 0; i < x.size(); ++i) e[i / (size_t) w] += (double) x[i] * x[i];
+        const double emx = *std::max_element (e.begin(), e.end());
+        for (size_t i = 3; i < e.size(); ++i)
+            if (e[i] > 0.25 * emx && e[i] > 4.0 * e[i - 3]) { ++attacks; i += 5; }
+        if (e.size() > 0 && e[0] > 0.25 * emx) ++attacks;   // starts on the hit
+    }
+    if (m.seconds < 3.0 && attacks <= 1) m.kind = Material::oneShot;
+    else if (m.percussive > drumShare) m.kind = Material::drumLoop;
+    // The same pitch hit over and over (a clap / tom / kick pattern with a ringing body): nearly every hit agrees on
+    // one note. (Tuned on 612 Splice loops: drum loops 93% found, melodic loops 93-94% keep a key.)
+    else if (m.onsetsPerSecond >= 1.0)
+    {
+        const auto h = detectLoopHitPitch (x, rate);
+        m.hitAgreement = h.clarity;
+        if (h.valid() && h.clarity >= 0.95f) m.kind = Material::drumLoop;
+    }
+    else m.kind = Material::tonal;
+    return m;
+}
+
+HitResult detectLoopHitPitch (const std::vector<float>& x, double rate)
+{
+    // Cut at each strong onset, pitch every hit, vote by loudness x clarity (kicks + toms usually win).
+    double envRate = 0;
+    const auto env = onsetEnvelope (x, rate, envRate);
+    double mx = 0; for (float v : env) mx = std::max (mx, (double) v);
+    std::vector<int> at;
+    for (size_t i = 1; i + 1 < env.size(); ++i)
+        if (env[i] > 0.3 * mx && env[i] >= env[i - 1] && env[i] > env[i + 1]) at.push_back ((int) std::lround (i * rate / envRate));
+    std::array<double, 12> vote {}; std::array<double, 12> midiSum {}, wSum {};
+    for (size_t k = 0; k < at.size() && k < 64; ++k)
+    {
+        const int a = std::max (0, at[k] - (int) (rate * 0.01));
+        const int b = k + 1 < at.size() ? at[k + 1] - (int) (rate * 0.005) : (int) x.size();
+        if (b - a < (int) (rate * 0.06)) continue;
+        std::vector<float> seg (x.begin() + a, x.begin() + std::min ((int) x.size(), b));
+        float pk = 0; for (float v : seg) pk = std::max (pk, std::abs (v));
+        const auto h = detectHitPitch (seg, rate);
+        if (! h.valid() || h.clarity < 0.15f) continue;
+        const double wgt = pk * pk * h.clarity;
+        vote[(size_t) h.pitchClass()] += wgt; midiSum[(size_t) h.pitchClass()] += wgt * h.midi; wSum[(size_t) h.pitchClass()] += wgt;
+    }
+    HitResult r;
+    int bp = -1; double bv = 0, tv = 0;
+    for (int i = 0; i < 12; ++i) { tv += vote[(size_t) i]; if (vote[(size_t) i] > bv) { bv = vote[(size_t) i]; bp = i; } }
+    if (bp < 0) return r;
+    r.midi = midiSum[(size_t) bp] / wSum[(size_t) bp];
+    r.clarity = (float) (bv / tv);
     return r;
 }
 

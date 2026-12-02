@@ -70,7 +70,8 @@ public:
     void mouseMove (const juce::MouseEvent&) override { repaint(); }
     juce::String getTooltip() override;
     void tick (bool upgraded);                        // 30 Hz: smooth everything towards what's true now
-    std::function<void()> onTrackKeyClick;
+    std::function<void()> onTrackKeyClick, onAltClick;
+    juce::Rectangle<int> altArea() const { return { 22, 14 + 90, 256, 16 }; }
     juce::Rectangle<int> trackArea() const { return { 0, 0, 300, getHeight() }; }
     juce::Rectangle<int> songArea() const  { return { getWidth() - 300, 0, 300, getHeight() }; }
     juce::Rectangle<int> wheelArea() const { return { 300, 0, getWidth() - 600, getHeight() }; }

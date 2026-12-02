@@ -246,6 +246,17 @@ static void detectionTests()
         check (k.confidence < 0.5f, "drum loop: not sure of a key (" + juce::String (k.confidence, 2) + ")");
     }
 
+    {
+        // What one LEARN analysis costs (20 s at ~11 kHz on the worker thread): key + tempo + what kind of audio + hit pitch.
+        auto music = chords ({ { 45, 57, 60, 64 }, { 41, 53, 57, 60 } }, 124, 4, SR);
+        Buf mixb (2, (int) (SR * 20)); for (int c = 0; c < 2; ++c) for (int i = 0; i < mixb.getNumSamples(); ++i) mixb.setSample (c, i, music.getSample (c, i % music.getNumSamples()));
+        auto m = monoOf (mixb); double lr; auto low = af::downsample (m.data(), (int) m.size(), SR, lr);
+        const double t0 = juce::Time::getMillisecondCounterHiRes();
+        auto k = af::detectKey (low, lr); af::TempoOptions to; af::detectTempo (low, lr, to); af::classifyMaterial (low, lr, k); af::detectLoopHitPitch (low, lr);
+        const double ms = juce::Time::getMillisecondCounterHiRes() - t0;
+        std::printf ("    one full LEARN analysis of 20 s: %.0f ms on one core (background thread)\n", ms);
+        check (ms < 1500.0, "LEARN analysis stays light: " + juce::String (ms, 0) + " ms");
+    }
     std::printf ("\n== Tempo detection (click tracks) ==\n");
     for (double bpm : { 85.0, 100.0, 120.0, 124.0, 128.0, 140.0, 150.0, 174.0 })
     {
@@ -316,6 +327,138 @@ static void shiftMathTests()
     check (! plan (-1, true, 5, true, true, 0).valid && ! plan (3, true, -1, true, true, 0).valid, "no plan without both keys");
     check (camelot (9, true) == "8A" && camelot (0, false) == "8B" && camelot (5, true) == "4A" && camelot (8, false) == "4B" && camelot (8, true) == "1A" && camelot (11, false) == "1B",
            "Camelot: Am 8A, C 8B, Fm 4A, A♭ 4B, G♯m 1A, B 1B");
+}
+
+// ── 2b. Hits: pitch, material, snapping ─────────────────────────────────────
+static Buf hit (double hz, double secs, double fs, double sweep = 0.0, double noise = 0.0, double decay = 6.0)
+{
+    Buf b (2, (int) (secs * fs)); b.clear(); juce::Random r (11);
+    double ph = 0;
+    for (int i = 0; i < b.getNumSamples(); ++i)
+    {
+        const double t = i / fs;
+        const double f = hz * (1.0 + sweep * std::exp (-t * 40.0));
+        ph += twoPi * f / fs;
+        const double v = (std::sin (ph) + 0.3 * std::sin (2 * ph)) * std::exp (-t * decay) * std::min (1.0, t / 0.001)
+                       + noise * (r.nextFloat() * 2 - 1) * std::exp (-t * 30.0);
+        for (int c = 0; c < 2; ++c) b.setSample (c, i, (float) (0.6 * v));
+    }
+    return b;
+}
+
+static void hitTests()
+{
+    std::printf ("\n== Hits (drums, one-shots) ==\n");
+    using namespace keymath;
+    // Sam's case: song A♭ major, clap at C# -> down 1 to C (not up 4 to F, not 0: C# is a scale note but not a target)
+    auto p = planHit (1, 8, false, false, 0);
+    check (p.valid && p.total == -1 && p.targetRoot == 0, "A\xe2\x99\xad major, clap at C# -> C (" + semisText (p.total) + ")");
+    check (hitPlanText ("CLAP", 1, p) == juce::String::fromUTF8 ("CLAP AT C\xe2\x99\xaf \xe2\x86\x92 C (-1 ST)"), "text: " + hitPlanText ("CLAP", 1, p));
+    check (hitPlanText ("KICK", 9, planHit (9, 8, false, false, 0), 8, false) == juce::String::fromUTF8 ("KICK AT A \xe2\x86\x92 A\xe2\x99\xad (-1 ST)"), "target spelled in the song key: " + hitPlanText ("KICK", 9, planHit (9, 8, false, false, 0), 8, false));
+    check (planHit (7, 8, false, false, 0).total == 1, "kick at G in A\xe2\x99\xad major -> +1 to A\xe2\x99\xad (not -2 to F)");
+    check (planHit (1, 5, true, false, 0).total == -1, "F minor uses the same notes: C# -> C (-1)");
+    check (planHit (8, 8, false, false, 0).total == 0 && planHit (3, 8, false, false, 0).total == 0, "A\xe2\x99\xad and E\xe2\x99\xad are already good: 0");
+    check (planHit (10, 8, false, false, 0).total == -2, "B\xe2\x99\xad: tie between -2 (A\xe2\x99\xad) and +2 (C) goes down");
+    check (planHit (1, 8, false, true, 0).total == 0, "ANY SCALE NOTE: C# (D\xe2\x99\xad) is in A\xe2\x99\xad major: 0");
+    check (planHit (6, 0, false, false, 0).total == 1, "C major, hit at F# -> +1 to G");
+
+    // Pitch of synthetic hits (a kick with a pitch drop, a tom, a noisy clap body)
+    struct C { const char* name; double hz, sweep, noise, decay; };
+    for (auto c : { C { "kick A1 (55 Hz) with a pitch drop", 55.0, 2.5, 0.05, 6.0 }, C { "808 F1 (43.7 Hz), long", 43.65, 0.8, 0.0, 1.5 },
+                    C { "tom D3 (146.8 Hz)", 146.83, 0.3, 0.1, 8.0 }, C { "clap body C#4 (277 Hz) under noise", 277.18, 0.0, 0.8, 18.0 } })
+    {
+        auto b = hit (c.hz, 1.5, SR, c.sweep, c.noise, c.decay);
+        auto m = monoOf (b);
+        const auto h = af::detectHitPitch (m, SR);
+        const double want = 69.0 + 12.0 * std::log2 (c.hz / 440.0);
+        double err = std::fmod (h.midi - want, 12.0); if (err > 6) err -= 12; if (err < -6) err += 12;
+        check (h.valid() && std::abs (err) <= 0.5, juce::String (c.name) + ": " + juce::String (h.midi, 2) + " (want " + juce::String (want, 2) + ")");
+        check (af::classifyMaterial (m, SR, keyOf (b, SR)).kind == af::Material::oneShot, juce::String (c.name) + ": read as a one-shot");
+    }
+    // A drum loop (kick + hats) is a drum loop; a chord loop is tonal.
+    {
+        auto d = clicks (124, 4, SR);
+        auto m = monoOf (d);
+        auto k = keyOf (d, SR);
+        check (af::classifyMaterial (m, SR, k).kind == af::Material::drumLoop, "kick + hat loop: a drum loop");
+        auto ch = chords ({ { 45, 57, 60, 64 }, { 41, 53, 57, 60 }, { 48, 55, 60, 64 }, { 43, 55, 59, 62 } }, 120, 4, SR);
+        auto m2 = monoOf (ch);
+        check (af::classifyMaterial (m2, SR, keyOf (ch, SR)).kind == af::Material::tonal, "chord loop: tonal (gets a key)");
+    }
+    // Through LEARN: a kick pattern at A1 in an A♭ major song -> a HIT at A, shift -1 to A♭
+    {
+        auto proc = makeProc (hz::LicenceInfo::pro);
+        proc->setSongKey (8, false);
+        auto one = hit (55.0, 60.0 / 124.0, SR, 2.5, 0.05, 6.0);
+        Buf pattern (2, one.getNumSamples() * 8);
+        for (int k = 0; k < 8; ++k) for (int c = 0; c < 2; ++c) pattern.copyFrom (c, k * one.getNumSamples(), one, c, 0, one.getNumSamples());
+        TestPlayHead ph; ph.bpm = 124;
+        {
+            auto m = monoOf (pattern); double lr; auto low = af::downsample (m.data(), (int) m.size(), SR, lr);
+            auto k = af::detectKey (low, lr); auto mt = af::classifyMaterial (low, lr, k);
+            std::printf ("    kick pattern: percussive %.2f, strong notes %d, onsets/s %.2f, kind %d\n", mt.percussive, mt.strongNotes, mt.onsetsPerSecond, (int) mt.kind);
+            auto c1 = hit (277.18, 60.0 / 128.0, SR, 0.0, 0.5, 14.0);
+            Buf cp (2, c1.getNumSamples() * 8);
+            for (int q = 0; q < 8; ++q) for (int c = 0; c < 2; ++c) cp.copyFrom (c, q * c1.getNumSamples(), c1, c, 0, c1.getNumSamples());
+            auto cm = monoOf (cp); auto clow = af::downsample (cm.data(), (int) cm.size(), SR, lr);
+            auto ck = af::detectKey (clow, lr); auto ct = af::classifyMaterial (clow, lr, ck);
+            const auto lh = af::detectLoopHitPitch (clow, lr);
+            std::printf ("    clap pattern: percussive %.2f, strong notes %d, onsets/s %.2f, agreement %.2f (pitch %.2f), kind %d\n", ct.percussive, ct.strongNotes, ct.onsetsPerSecond, lh.clarity, lh.midi, (int) ct.kind);
+        }
+        run (*proc, pattern, (int) (SR * 22), &ph);
+        for (int i = 0; i < 300 && proc->isLearning (APP::trackTarget); ++i) juce::Thread::sleep (20);
+        const auto f = proc->getFound (APP::trackTarget);
+        const auto e = proc->resolve();
+        check (f.isHit && f.root == 9, "LEARN on a kick track: a hit at " + noteName (f.root, false) + " (A)");
+        check (e.plan.valid && e.plan.total == -1, "... shifted " + semisText (e.plan.total) + " to A\xe2\x99\xad");
+    }
+    // Through LEARN: a clap pattern (C#4 body) in A♭ major -> a hit at C#, -1 to C (Sam's case, live)
+    {
+        auto proc = makeProc (hz::LicenceInfo::pro);
+        proc->setSongKey (8, false);
+        auto one = hit (277.18, 60.0 / 128.0, SR, 0.0, 0.5, 14.0);
+        Buf pattern (2, one.getNumSamples() * 8);
+        for (int k = 0; k < 8; ++k) for (int c = 0; c < 2; ++c) pattern.copyFrom (c, k * one.getNumSamples(), one, c, 0, one.getNumSamples());
+        TestPlayHead ph; ph.bpm = 128;
+        run (*proc, pattern, (int) (SR * 24), &ph);
+        for (int i = 0; i < 300 && proc->isLearning (APP::trackTarget); ++i) juce::Thread::sleep (20);
+        const auto f = proc->getFound (APP::trackTarget);
+        check (f.isHit && f.root == 1 && proc->resolve().plan.total == -1, "LEARN on a clap track: " + (f.isHit ? "hit at " + noteName (f.root, true) : keyName (f.root, f.minor)) + ", shift " + semisText (proc->resolve().plan.total) + " [" + f.why + "]");
+    }
+    // Drop a one-shot: pitched, not looped, doesn't replace the track, exports once.
+    {
+        auto proc = makeProc (hz::LicenceInfo::pro);
+        proc->setSongKey (8, false);
+        juce::String err;
+        proc->loadSampleAudio (hit (277.18, 0.6, SR, 0.0, 0.5, 14.0), SR, "Clap - Big Room", "", err);
+        proc->renderNowForTest();
+        auto smp = proc->getSample(); auto l = proc->getLoop();
+        check (smp->kind == 1 && smp->root == 1, "dropped clap: one-shot at " + noteName (smp->root, false));
+        check (l != nullptr && l->oneShot && l->semis == -1.0f && ! proc->resolve().samplePlaying, "rendered -1 st, doesn't play in place of the track");
+        auto f = proc->exportLoop (err, juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("af-oneshot"));
+        double fs; auto b = readWav (f, fs);
+        check (b.getNumSamples() == l->audio.getNumSamples(), "export: one pass (" + f.getFileName() + ")");
+        f.getParentDirectory().deleteRecursively();
+        proc->loadSampleAudio (hit (277.18, 0.6, SR, 0.0, 0.5, 14.0), SR, "Clap_Big_Room_E", "", err);
+        proc->renderNowForTest();
+        check (proc->getSample()->root == 4 && proc->getSample()->keyFromName, "a note in the file name wins (E)");
+    }
+}
+
+// ── 2c. Two guesses ──────────────────────────────────────────────────────────
+static void twoGuessTests()
+{
+    std::printf ("\n== Two guesses ==\n");
+    auto prog = std::vector<std::vector<int>> { { 41, 53, 56, 60 }, { 48, 60, 63, 67 }, { 41, 53, 56, 60 }, { 48, 60, 63, 67 } };   // Fm / Cm: ambiguous
+    auto k = keyOf (chords (prog, 120, 4, SR), SR);
+    check (k.altRoot >= 0, "a runner-up: " + keymath::keyName (k.root, k.minor) + " or " + keymath::keyName (k.altRoot, k.altMinor)
+           + " (" + juce::String (k.pairSure, 2) + " / " + juce::String (k.altSure, 2) + ")");
+    check (keymath::relation (k.altRoot, k.altMinor, k.root, k.minor) != keymath::relative && ! (k.altRoot == k.root && k.altMinor == k.minor), "the runner-up isn't the same pair");
+    check (k.pairSure >= k.altSure && k.pairSure + k.altSure <= 1.001f, "sure values make sense");
+    auto p = makeProc (hz::LicenceInfo::pro);
+    p->setTrackFoundForTest (5, true);
+    p->setTrackKeyByHand (0, true);
+    check (p->getFound (APP::trackTarget).root == 0 && p->getFound (APP::trackTarget).manual, "choosing the other guess sets the track key");
 }
 
 // ── 3. Live shift ────────────────────────────────────────────────────────────
@@ -711,6 +854,25 @@ static void snapshots (const juce::File& outDir)
     });
     snap ("ui-11-trial-ended.png", hz::LicenceInfo::trialExpired, [&] (APP& p, TestPlayHead& ph) { learned (p, ph); p.setSongKey (0, true); });
     snap ("ui-12-licensed-panel.png", hz::LicenceInfo::pro, nullptr, "");
+    snap ("ui-14-hit-clap.png", hz::LicenceInfo::pro, [&] (APP& p, TestPlayHead& ph)
+    {
+        p.setSongKey (8, false);
+        auto one = hit (277.18, 60.0 / 128.0, SR, 0.0, 0.5, 14.0);
+        Buf pat (2, one.getNumSamples() * 8);
+        for (int k = 0; k < 8; ++k) for (int c = 0; c < 2; ++c) pat.copyFrom (c, k * one.getNumSamples(), one, c, 0, one.getNumSamples());
+        run (p, pat, (int) (SR * 24), &ph);
+        for (int i = 0; i < 300 && p.isLearning (APP::trackTarget); ++i) juce::Thread::sleep (20);
+        juce::String err;
+        p.loadSampleAudio (hit (55.0, 0.8, SR, 2.5, 0.05, 6.0), SR, "Kick - Deep Room", "", err);
+        p.renderNowForTest();
+    });
+    snap ("ui-15-two-guesses-close.png", hz::LicenceInfo::pro, [&] (APP& p, TestPlayHead& ph)
+    {
+        auto amb = chords ({ { 41, 53, 56, 60 }, { 48, 60, 63, 67 }, { 41, 53, 56, 60 }, { 48, 60, 63, 67 } }, 128, 4, SR);
+        run (p, amb, (int) (SR * 21), &ph);
+        for (int i = 0; i < 300 && p.isLearning (APP::trackTarget); ++i) juce::Thread::sleep (20);
+        p.setSongKey (8, false);
+    });
     snap ("ui-13-set-by-hand.png", hz::LicenceInfo::pro, [&] (APP& p, TestPlayHead& ph) { learned (p, ph); p.setTrackKeyByHand (2, true); p.setSongKey (9, true); });
 }
 
@@ -815,18 +977,27 @@ int main (int argc, char** argv)
         const juce::File out { juce::String (argv[3]) };
         out.createDirectory();
         std::vector<bench::KeyVariant> kv;
-        kv.push_back ({ "AutoFind 1.0.1 (audio only)", af::KeyOptions() });
-        { af::KeyOptions o; o.profile = af::profLoopsV1; kv.push_back ({ "AutoFind 1.0.0 (audio only, before)", o }); }
+        kv.push_back ({ "AutoFind 1.1.0 (audio only)", af::KeyOptions() });
+        { af::KeyOptions o; o.profile = af::profLoopsV1; kv.push_back ({ "AutoFind 1.0.0 (audio only)", o }); }
         { af::KeyOptions o; o.profile = af::profEdma; kv.push_back ({ "baseline: same chroma + EDMA profile (Faraldo et al. / Essentia)", o }); }
         { af::KeyOptions o; o.profile = af::profTemperley; kv.push_back ({ "baseline: same chroma + Temperley profile", o }); }
         { af::KeyOptions o; o.profile = af::profKrumhansl; kv.push_back ({ "baseline: same chroma + Krumhansl profile", o }); }
-        kv.push_back ({ "AutoFind 1.0.1 + key in the file name (drop mode)", af::KeyOptions(), true });
+        kv.push_back ({ "AutoFind 1.1.0 + key in the file name (drop mode)", af::KeyOptions(), true });
         std::vector<bench::TempoVariant> tv;
         tv.push_back ({ "audio only (LEARN on a track)", af::TempoOptions(), false, false });
         tv.push_back ({ "audio + loop length (dropped loop)", af::TempoOptions(), true, false });
         tv.push_back ({ "audio + loop length + file name (dropped loop, as shipped)", af::TempoOptions(), true, true });
         const auto md = bench::run (list, kv, tv, out.getChildFile ("benchmark-per-file.tsv"));
         out.getChildFile ("benchmark.md").replaceWithText (md);
+        std::printf ("%s\n", md.toRawUTF8());
+        return 0;
+    }
+    if (mode == "hits" && argc > 3)
+    {
+        std::vector<bench::HitVariant> v { { "AutoFind 1.1.0", af::HitOptions() } };
+        const juce::File out { juce::String (argv[3]) }; out.createDirectory();
+        const auto md = bench::runHits (juce::File (juce::String (argv[2])), v, out.getChildFile ("hits-per-file.tsv"));
+        out.getChildFile ("hits.md").replaceWithText (md);
         std::printf ("%s\n", md.toRawUTF8());
         return 0;
     }
@@ -846,6 +1017,8 @@ int main (int argc, char** argv)
     outDir.createDirectory();
     detectionTests();
     shiftMathTests();
+    hitTests();
+    twoGuessTests();
     liveShiftTests();
     learnTests();
     sampleTests (outDir);

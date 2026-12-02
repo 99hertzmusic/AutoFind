@@ -600,7 +600,10 @@ juce::String FinderView::getTooltip()
 {
     const auto p = getMouseXYRelative();
     if (trackArea().contains (p))
-        return p.y < 130 ? "The track's key (and how sure AutoFind is). Click to set it by hand if it's wrong."
+        if (altArea().contains (p) && track.altRoot >= 0 && ! track.isHit)
+            return "AutoFind's second guess. Sounds off? Try the other key: click to use it.";
+        if (track.isHit && p.y < 112) return "The hit's note (its pitch, not a key). It moves to the nearest good note of the song key. Click to set it by hand.";
+        return p.y < 100 ? "The track's key (and how sure AutoFind is). Click to set it by hand if it's wrong."
                          : "The track's tempo. Shown only: AutoFind changes the key, not the speed.";
     if (songArea().contains (p))
         return "The song's key (pick it below) and the shift that moves the track into it. A relative key (same notes) counts as a match.";
@@ -609,7 +612,8 @@ juce::String FinderView::getTooltip()
 
 void FinderView::mouseDown (const juce::MouseEvent& e)
 {
-    if (trackArea().contains (e.getPosition()) && e.y < 130 && onTrackKeyClick) onTrackKeyClick();
+    if (altArea().contains (e.getPosition()) && track.altRoot >= 0 && ! track.isHit && ! track.manual) { if (onAltClick) onAltClick(); return; }
+    if (trackArea().contains (e.getPosition()) && e.y < 100 && onTrackKeyClick) onTrackKeyClick();
 }
 
 void FinderView::paint (juce::Graphics& g)
@@ -624,13 +628,18 @@ void FinderView::paint (juce::Graphics& g)
         auto r = area.withWidth (300.0f).reduced (22.0f, 14.0f);
         g.setFont (Fonts::led (12.0f, 0.14f));
         glowText (g, "TRACK", r.withHeight (16.0f), juce::Justification::centredLeft, A.withAlpha (0.75f));
-        juce::String st = track.manual ? "SET BY HAND" : track.valid() ? "LEARNED" : "NOT LEARNED YET";
+        juce::String st = track.manual ? "SET BY HAND" : track.valid() ? (track.isHit ? "PITCH OF THE HITS" : "LEARNED") : "NOT LEARNED YET";
         if (learning) st = heard ? "LISTENING " + juce::String (juce::roundToInt (learnProgress * 100.0f)) + "%" : "PRESS PLAY";
         g.setFont (Fonts::led (10.5f, 0.08f));
         glowText (g, st, r.withHeight (16.0f), juce::Justification::centredRight, A.withAlpha (learning ? 0.9f : 0.5f));
 
         const bool has = track.valid();
-        const auto key = has ? keymath::keyName (track.root, track.minor) : (learning && shown.valid() ? keymath::keyName (shown.root, shown.minor) : juce::String ("--"));
+        auto nameOf = [] (const AutoFindAudioProcessor::Found& f)
+        {
+            if (f.isHit) return keymath::noteName (f.root, true) + (f.hitMidi >= 0 ? juce::String ((int) std::floor (std::round (f.hitMidi) / 12.0) - 1) : juce::String());
+            return keymath::keyName (f.root, f.minor);
+        };
+        const auto key = has ? nameOf (track) : (learning && shown.valid() ? nameOf (shown) : juce::String ("--"));
         float fs = 38.0f;
         while (fs > 22.0f && textWidth (Fonts::led (fs, 0.02f), key) > r.getWidth()) fs -= 1.0f;
         g.setFont (Fonts::led (fs, 0.02f));
@@ -642,7 +651,7 @@ void FinderView::paint (juce::Graphics& g)
         const auto k2 = has ? track : shown;
         auto row = juce::Rectangle<float> (r.getX(), r.getY() + 70.0f, r.getWidth(), 16.0f);
         g.setFont (Fonts::led (12.0f, 0.08f));
-        juce::String cam = k2.valid() ? keymath::camelot (k2.root, k2.minor) : juce::String ("--");
+        juce::String cam = k2.valid() ? (k2.isHit ? juce::String ("HIT") : keymath::camelot (k2.root, k2.minor)) : juce::String ("--");
         glowText (g, cam, row.withWidth (40.0f), juce::Justification::centredLeft, A.withAlpha (0.8f));
         const float sure = juce::jlimit (0.0f, 1.0f, conf);
         g.setFont (Fonts::led (10.5f, 0.08f));
@@ -654,8 +663,30 @@ void FinderView::paint (juce::Graphics& g)
         g.setFont (Fonts::led (11.0f, 0.04f));
         glowText (g, track.manual ? juce::String() : juce::String (juce::roundToInt (sure * 100.0f)) + "%", row, juce::Justification::centredRight, A.withAlpha (0.8f));
 
+        // TWO GUESSES: the runner-up key (another pair), one click to use it. Lit up when it's nearly as likely.
+        if (k2.valid() && ! k2.isHit && ! track.manual && k2.altRoot >= 0)
+        {
+            auto ar = altArea().toFloat();
+            const float scale = k2.pairSure > 0 ? juce::jlimit (0.0f, 1.0f, k2.confidence / k2.pairSure) : 0.0f;
+            const float altPct = juce::jlimit (0.0f, 1.0f, k2.altSure * scale);
+            const bool closeCall = k2.close();
+            const bool over = isMouseOver() && ar.contains (getMouseXYRelative().toFloat());
+            if (closeCall || over)
+            {
+                g.setColour (A.withAlpha (closeCall ? 0.16f : 0.08f)); g.fillRoundedRectangle (ar.expanded (4.0f, 2.0f), 3.0f);
+                if (closeCall) { g.setColour (A.withAlpha (0.6f)); g.drawRoundedRectangle (ar.expanded (4.0f, 2.0f), 3.0f, 1.0f); }
+            }
+            g.setFont (Fonts::led (12.0f, 0.06f));
+            glowText (g, "OR " + keymath::keyName (k2.altRoot, k2.altMinor), ar.withWidth (126.0f), juce::Justification::centredLeft, A.withAlpha (closeCall ? 1.0f : 0.6f));
+            auto abar = juce::Rectangle<float> (r.getX() + 130.0f, ar.getCentreY() - 2.0f, r.getWidth() - 170.0f, 4.0f);
+            g.setColour (A.withAlpha (0.12f)); g.fillRoundedRectangle (abar, 2.0f);
+            g.setColour (A.withAlpha (closeCall ? 0.95f : 0.5f)); g.fillRoundedRectangle (abar.withWidth (abar.getWidth() * altPct), 2.0f);
+            g.setFont (Fonts::led (11.0f, 0.04f));
+            glowText (g, closeCall ? "CHECK" : juce::String (juce::roundToInt (altPct * 100.0f)) + "%", ar.withX (r.getX()).withWidth (r.getWidth()), juce::Justification::centredRight, A.withAlpha (closeCall ? 1.0f : 0.6f));
+        }
+
         // Tempo
-        auto t = juce::Rectangle<float> (r.getX(), r.getY() + 104.0f, r.getWidth(), 16.0f);
+        auto t = juce::Rectangle<float> (r.getX(), r.getY() + 116.0f, r.getWidth(), 16.0f);
         g.setFont (Fonts::led (12.0f, 0.14f));
         glowText (g, "TEMPO", t, juce::Justification::centredLeft, A.withAlpha (0.75f));
         const double tb = has ? track.bpm : shown.bpm;
@@ -755,7 +786,9 @@ void FinderView::paint (juce::Graphics& g)
         const auto& tk = track.valid() ? track : shown;
         if (tk.valid()) outline (tk.root, tk.minor, A, 2.0f);
         // The shift: an arc from the track key to where it lands, sweeping smoothly when it changes.
-        if (track.valid() && eff.plan.valid && std::abs (shiftShown) > 0.02f)
+        if (track.isHit && eff.plan.valid && eff.plan.total != 0)
+            outline (eff.plan.targetRoot, false, A.withAlpha (0.55f), 1.2f);   // a hit: where its note lands (no fifths arc)
+        if (track.valid() && ! track.isHit && eff.plan.valid && std::abs (shiftShown) > 0.02f)
         {
             const float a0 = wheelAngle (wheelPos (track.root, track.minor));
             // Each semitone up = 7 steps round the wheel (mod 12): take the short way round to the target.
@@ -833,7 +866,7 @@ void FinderView::paint (juce::Graphics& g)
     if (eff.plan.valid && track.valid())
     {
         g.setFont (Fonts::led (11.5f, 0.06f));
-        glowText (g, keymath::planText (track.root, track.minor, songRoot, songMinor, eff.plan),
+        glowText (g, track.isHit ? keymath::hitPlanText ("HIT", track.root, eff.plan, songRoot, songMinor) : keymath::planText (track.root, track.minor, songRoot, songMinor, eff.plan),
                   area.withTop (area.getBottom() - 24.0f).withTrimmedBottom (8.0f), juce::Justification::centred, A.withAlpha (0.85f));
     }
 }
@@ -896,14 +929,22 @@ void SampleView::paint (juce::Graphics& g)
     if (isMouseOver() && ka.contains (mouse.toFloat())) { g.setColour (A.withAlpha (0.1f)); g.fillRoundedRectangle (ka, 3.0f); }
     if (isMouseOver() && ba.contains (mouse.toFloat())) { g.setColour (A.withAlpha (0.1f)); g.fillRoundedRectangle (ba, 3.0f); }
     g.setFont (Fonts::led (14.0f, 0.04f));
-    glowText (g, keymath::keyName (s->root, s->minor) + (s->keyManual ? "*" : ""), ka.reduced (3.0f, 0.0f), juce::Justification::centredLeft, A);
+    const juce::String what = s->kind != 0 ? AutoFindAudioProcessor::hitWord (s->name) + " AT " + keymath::noteName (s->root, true) : keymath::keyName (s->root, s->minor);
+    glowText (g, what + (s->keyManual ? "*" : ""), ka.reduced (3.0f, 0.0f), juce::Justification::centredLeft, A);
     g.setFont (Fonts::led (11.0f, 0.02f));
-    glowText (g, bpmText (s->bpm) + " BPM" + dot + juce::String (s->bars) + (s->bars == 1 ? " BAR" : " BARS"), ba.reduced (3.0f, 0.0f), juce::Justification::centredRight, A);
+    const juce::String right = s->kind == 1 ? juce::String ("ONE-SHOT") : bpmText (s->bpm) + " BPM" + dot + juce::String (s->bars) + (s->bars == 1 ? " BAR" : " BARS");
+    glowText (g, right, ba.reduced (3.0f, 0.0f), juce::Justification::centredRight, A);
+    if (s->keyFromName && ! s->keyManual)
+    {
+        g.setFont (Fonts::led (9.0f, 0.06f));
+        glowText (g, "FROM FILE NAME", in.withHeight (14.0f), juce::Justification::centredRight, A.withAlpha (0.55f));
+    }
 
     auto l = proc.getLoop();
     juce::String plays;
     if (l != nullptr)
-        plays = juce::String::fromUTF8 ("\xe2\x86\x92 ") + (l->targetRoot >= 0 ? keymath::keyName (l->targetRoot, l->targetMinor) : juce::String ("SAME KEY"))
+        plays = l->oneShot ? juce::String::fromUTF8 ("\xe2\x86\x92 ") + keymath::noteInKey (l->targetRoot, juce::roundToInt (proc.apvts.getRawParameterValue ("songRoot")->load()), proc.apvts.getRawParameterValue ("songMode")->load() > 0.5f) + dot + keymath::semisText (juce::roundToInt (l->semis)) + dot + "DRAG IT OUT"
+              : juce::String::fromUTF8 ("\xe2\x86\x92 ") + (l->targetRoot >= 0 ? keymath::keyName (l->targetRoot, l->targetMinor) : juce::String ("SAME KEY"))
               + dot + bpmText (l->playBpm) + " BPM" + (l->playBpm < l->hostBpm * 0.75 ? " (HALF)" : l->playBpm > l->hostBpm * 1.5 ? " (DOUBLE)" : "")
               + dot + keymath::semisText (juce::roundToInt (l->semis));
     else plays = proc.isRendering() ? "SHIFTING + STRETCHING" + ellipsis : juce::String();
@@ -1016,6 +1057,11 @@ AutoFindAudioProcessorEditor::AutoFindAudioProcessorEditor (AutoFindAudioProcess
     addAndMakeVisible (learnButton);
     addAndMakeVisible (finder);
     finder.onTrackKeyClick = [this] { showTrackKeyMenu(); };
+    finder.onAltClick = [this]
+    {
+        const auto f = proc.getFound (AutoFindAudioProcessor::trackTarget);
+        if (f.altRoot >= 0) { proc.setTrackKeyByHand (f.altRoot, f.altMinor); say ("USING " + keymath::keyName (f.altRoot, f.altMinor) + dot + "CLICK THE KEY TO GO BACK"); }
+    };
 
     for (int i = 0; i < 12; ++i)
     {
@@ -1143,7 +1189,14 @@ void AutoFindAudioProcessorEditor::showTrackKeyMenu (bool forTest)
     juce::PopupMenu m;
     m.setLookAndFeel (&getLookAndFeel());
     if (f.manual) m.addItem (100, "USE WHAT AUTOFIND HEARD");
-    addKeyItems (m, f.root, f.minor);
+    if (f.isHit)
+    {
+        m.addSectionHeader ("THE HIT'S NOTE");
+        for (int i = 0; i < 12; ++i) m.addItem (1 + i, keymath::noteName (i, true), true, i == f.root);
+        m.addSeparator();
+        m.addItem (200, "HITS GO TO ANY NOTE OF THE SCALE (NOT JUST THE MAIN NOTES)", true, proc.apvts.getRawParameterValue ("anyNote")->load() > 0.5f);
+    }
+    else addKeyItems (m, f.root, f.minor);
     if (forTest) return;
     juce::Component::SafePointer<AutoFindAudioProcessorEditor> safe (this);
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&finder).withTargetScreenArea (finder.localAreaToGlobal (finder.trackArea().withHeight (100))),
@@ -1151,6 +1204,7 @@ void AutoFindAudioProcessorEditor::showTrackKeyMenu (bool forTest)
     {
         if (safe == nullptr || r == 0) return;
         if (r == 100) safe->proc.setTrackKeyByHand (-1, false);
+        else if (r == 200) { auto* p = safe->proc.apvts.getParameter ("anyNote"); p->setValueNotifyingHost (p->getValue() > 0.5f ? 0.0f : 1.0f); }
         else safe->proc.setTrackKeyByHand ((r - 1) % 12, r > 12);
     });
 }
@@ -1383,7 +1437,7 @@ void AutoFindAudioProcessorEditor::timerCallback()
     }
     else if (! songSet)
     {
-        ledLabel = finder.track.valid() ? "TRACK " + keymath::keyName (finder.track.root, finder.track.minor) : "SONG KEY";
+        ledLabel = finder.track.valid() ? (finder.track.isHit ? "HIT AT " + keymath::noteName (finder.track.root, true) : "TRACK " + keymath::keyName (finder.track.root, finder.track.minor)) : "SONG KEY";
         ledText = "PICK THE SONG KEY BELOW";
     }
     else if (! finder.track.valid())
@@ -1392,7 +1446,7 @@ void AutoFindAudioProcessorEditor::timerCallback()
     }
     else if (e.plan.total == 0)
     {
-        ledLabel = "IN KEY"; ledText = e.plan.relativeMatch ? "RELATIVE KEY: SAME NOTES, NO SHIFT" : "ALREADY IN THE SONG KEY";
+        ledLabel = "IN KEY"; ledText = finder.track.isHit ? "THE HIT IS ON A GOOD NOTE: NO SHIFT" : e.plan.relativeMatch ? "RELATIVE KEY: SAME NOTES, NO SHIFT" : "ALREADY IN THE SONG KEY";
     }
     else if (! e.liveAllowed)
     {
@@ -1404,7 +1458,9 @@ void AutoFindAudioProcessorEditor::timerCallback()
     }
     else
     {
-        ledLabel = "SHIFTING"; ledText = keymath::semisText (e.plan.total) + " INTO " + keymath::keyName (e.plan.targetRoot, e.plan.targetMinor);
+        ledLabel = "SHIFTING";
+        ledText = finder.track.isHit ? "HIT " + keymath::noteName (finder.track.root, true) + juce::String::fromUTF8 (" \xe2\x86\x92 ") + keymath::noteInKey (e.plan.targetRoot, songRoot, songMinor) + " (" + keymath::semisText (e.plan.total) + ")"
+                                     : keymath::semisText (e.plan.total) + " INTO " + keymath::keyName (e.plan.targetRoot, e.plan.targetMinor);
     }
     sampleView.repaint();
     dragOut.repaint();

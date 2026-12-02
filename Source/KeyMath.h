@@ -2,6 +2,7 @@
 // AutoFind: key names, Camelot codes and THE SHIFT MATHS (how many semitones move a track into the song key).
 // Header-only, no state: the processor, the editor, the benchmark and the tests all use it.
 #include <juce_core/juce_core.h>
+#include <vector>
 
 namespace keymath
 {
@@ -114,6 +115,52 @@ inline juce::String planText (int trackRoot, bool trackMinor, int songRoot, bool
     auto s = keyName (trackRoot, trackMinor) + arrow + keyName (songRoot, songMinor);
     if (p.total == 0) s << (p.relativeMatch ? " (RELATIVE, NO SHIFT)" : " (SAME KEY, NO SHIFT)");
     else s << " (" << semisText (p.total) << ")";
+    return s;
+}
+
+// ── Hits (drums, one-shots): snap the hit's note to the nearest good note of the song key ─────────────────
+// Good notes = the major triad of the key's pair + its relative minor root: in A♭ major (or F minor) A♭ C E♭ F.
+// looser = any note of the scale. The move is the smallest (-6..+6); a tie goes down.
+inline std::vector<int> hitTargets (int songRoot, bool songMinor, bool looser)
+{
+    const int M = wrap12 (songMinor ? songRoot + 3 : songRoot);
+    if (looser) return { M, wrap12 (M + 2), wrap12 (M + 4), wrap12 (M + 5), wrap12 (M + 7), wrap12 (M + 9), wrap12 (M + 11) };
+    return { M, wrap12 (M + 4), wrap12 (M + 7), wrap12 (M + 9) };
+}
+inline int snapMove (int hitPc, const std::vector<int>& targets)
+{
+    int best = 99;
+    for (int t : targets)
+        for (int d : { wrap12 (t - hitPc), wrap12 (t - hitPc) - 12 })
+            if (std::abs (d) < std::abs (best) || (std::abs (d) == std::abs (best) && d < best)) best = d;
+    return best == 99 ? 0 : best;
+}
+inline ShiftPlan planHit (int hitPc, int songRoot, bool songMinor, bool looser, int nudge)
+{
+    ShiftPlan p;
+    if (hitPc < 0 || songRoot < 0) return p;
+    p.valid = true;
+    p.autoSemis = snapMove (wrap12 (hitPc), hitTargets (songRoot, songMinor, looser));
+    p.total = juce::jlimit (-12, 12, p.autoSemis + nudge);
+    p.targetRoot = wrap12 (hitPc + p.total);
+    return p;
+}
+// A note spelled the way the song key writes it (A♭ major: A♭ C E♭ F; E major: G♯ ...).
+inline juce::String noteInKey (int pc, int songRoot, bool songMinor)
+{
+    const int M = wrap12 (songMinor ? songRoot + 3 : songRoot);
+    const bool flats = M == 5 || M == 10 || M == 3 || M == 8 || M == 1;   // F B♭ E♭ A♭ D♭ (and their relative minors)
+    static const char* flat[]  = { "C", "D\xe2\x99\xad", "D", "E\xe2\x99\xad", "E", "F", "G\xe2\x99\xad", "G", "A\xe2\x99\xad", "A", "B\xe2\x99\xad", "B" };
+    static const char* sharp[] = { "C", "C\xe2\x99\xaf", "D", "D\xe2\x99\xaf", "E", "F", "F\xe2\x99\xaf", "G", "G\xe2\x99\xaf", "A", "A\xe2\x99\xaf", "B" };
+    return juce::String::fromUTF8 ((flats ? flat : sharp)[wrap12 (pc)]);
+}
+// "CLAP AT C♯ → C (−1 ST)": the hit's own note in sharps (as producers say it), the target in the song key's spelling.
+inline juce::String hitPlanText (const juce::String& what, int hitPc, const ShiftPlan& p, int songRoot = -1, bool songMinor = false)
+{
+    if (! p.valid) return {};
+    const auto arrow = juce::String::fromUTF8 (" \xe2\x86\x92 ");
+    auto s = what + " AT " + noteName (hitPc, true) + arrow + (songRoot >= 0 ? noteInKey (p.targetRoot, songRoot, songMinor) : noteName (p.targetRoot, true));
+    s << (p.total == 0 ? " (IN KEY, NO SHIFT)" : " (" + semisText (p.total) + ")");
     return s;
 }
 } // namespace keymath

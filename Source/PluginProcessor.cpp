@@ -53,6 +53,7 @@ AutoFindAudioProcessor::AutoFindAudioProcessor()
     pRelative = apvts.getRawParameterValue ("relative");
     pVoice    = apvts.getRawParameterValue ("voice");
     pPlay     = apvts.getRawParameterValue ("play");
+    pAnyNote  = apvts.getRawParameterValue ("anyNote");
     apvts.addParameterListener ("songRoot", this);
     apvts.addParameterListener ("songMode", this);
 
@@ -88,6 +89,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoFindAudioProcessor::crea
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "relative", 1 }, "Shift To Relative", true));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "voice", 1 }, "Natural Voice", false));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "play", 1 }, "Play Sample", true));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "anyNote", 1 }, "Hits Snap To Any Scale Note", false));   // 1.1
     return l;
 }
 
@@ -179,10 +181,16 @@ AutoFindAudioProcessor::Effective AutoFindAudioProcessor::resolve() const
     Effective e;
     const int tr = trackRootA.load();
     if (songSet.load())
-        e.plan = keymath::plan (tr, trackMinorA.load(), juce::roundToInt (pSongRoot->load()), pSongMode->load() > 0.5f,
-                                pRelative->load() > 0.5f, juce::roundToInt (pNudge->load()));
+    {
+        if (trackHitA.load())
+            e.plan = keymath::planHit (tr, juce::roundToInt (pSongRoot->load()), pSongMode->load() > 0.5f,
+                                       pAnyNote->load() > 0.5f, juce::roundToInt (pNudge->load()));
+        else
+            e.plan = keymath::plan (tr, trackMinorA.load(), juce::roundToInt (pSongRoot->load()), pSongMode->load() > 0.5f,
+                                    pRelative->load() > 0.5f, juce::roundToInt (pNudge->load()));
+    }
     e.liveAllowed = afind::gate::liveShiftAllowed (upgraded.load());
-    e.samplePlaying = afind::gate::samplePlayAllowed (upgraded.load()) && pPlay->load() > 0.5f && audioLoop != nullptr;
+    e.samplePlaying = afind::gate::samplePlayAllowed (upgraded.load()) && pPlay->load() > 0.5f && audioLoop != nullptr && ! audioLoop->oneShot;
     e.shifting = e.liveAllowed && pShift->load() > 0.5f && e.plan.valid && e.plan.total != 0 && ! e.samplePlaying;
     return e;
 }
@@ -336,8 +344,8 @@ void AutoFindAudioProcessor::setTrackKeyByHand (int root, bool minor)
         const juce::SpinLock::ScopedLockType l (foundLock);
         auto& f = found[trackTarget];
         if (root < 0) { f = heardTrack; }
-        else { f.root = keymath::wrap12 (root); f.minor = minor; f.manual = true; }
-        trackRootA = f.root; trackMinorA = f.minor;
+        else { f.root = keymath::wrap12 (root); f.minor = f.isHit ? false : minor; f.manual = true; }
+        trackRootA = f.root; trackMinorA = f.minor; trackHitA = f.isHit;
     }
     if (root >= 0 && learning[trackTarget].load()) learning[trackTarget] = false;   // a key set by hand stops LEARN
 }
@@ -355,7 +363,7 @@ void AutoFindAudioProcessor::setTrackFoundForTest (int root, bool minor, double 
     const juce::SpinLock::ScopedLockType l (foundLock);
     Found f; f.root = root; f.minor = minor; f.bpm = bpm; f.confidence = 0.8f; f.tonality = 1.0f;
     found[trackTarget] = heardTrack = listening[trackTarget] = f;
-    trackRootA = root; trackMinorA = minor;
+    trackRootA = root; trackMinorA = minor; trackHitA = false;
     learning[trackTarget] = false;
 }
 
@@ -397,6 +405,23 @@ void AutoFindAudioProcessor::analyseLearning (int t, bool final)
     Found f;
     f.root = k.root; f.minor = k.minor; f.confidence = k.confidence; f.tonality = k.tonality;
     f.chroma = k.chroma; f.prob = k.prob;
+    f.altRoot = k.altRoot; f.altMinor = k.altMinor; f.pairSure = k.pairSure; f.altSure = k.altSure;
+    if (t == trackTarget)
+    {
+        // Drums / hits get a NOTE (their pitch), tonal music a KEY. Decided from the audio.
+        const auto mat = af::classifyMaterial (x, lowRate, k);
+        f.why << "percussive " << juce::String (mat.percussive, 2) << ", notes " << mat.strongNotes << ", hits/s " << juce::String (mat.onsetsPerSecond, 2)
+              << ", agreement " << juce::String (mat.hitAgreement, 2) << ", kind " << (int) mat.kind;
+        if (mat.kind != af::Material::tonal)
+        {
+            const auto h = mat.kind == af::Material::oneShot ? af::detectHitPitch (x, lowRate) : af::detectLoopHitPitch (x, lowRate);
+            if (h.valid())
+            {
+                f.isHit = true; f.hitMidi = h.midi; f.hitClarity = h.clarity;
+                f.root = h.pitchClass(); f.minor = false; f.confidence = h.clarity; f.altRoot = -1;
+            }
+        }
+    }
     f.bpm = tr.bpm; f.bpmConfidence = tr.confidence;
     const juce::SpinLock::ScopedLockType l (foundLock);
     if (t == trackTarget && f.bpm <= 0.0) f.bpm = listening[trackTarget].bpm;
@@ -406,7 +431,7 @@ void AutoFindAudioProcessor::analyseLearning (int t, bool final)
         if (t == trackTarget)
         {
             heardTrack = f;
-            if (! found[trackTarget].manual) { found[trackTarget] = f; trackRootA = f.root; trackMinorA = f.minor; }
+            if (! found[trackTarget].manual) { found[trackTarget] = f; trackRootA = f.root; trackMinorA = f.minor; trackHitA = f.isHit; }
         }
         else { found[songTarget] = f; songLearnDone = true; }
     }
@@ -529,8 +554,19 @@ void AutoFindAudioProcessor::analyseSample()
     const auto k = af::detectKey (low, lr);
     s->detectedRoot = k.root; s->detectedMinor = k.minor; s->keyConfidence = k.confidence; s->prob = k.prob;
     s->root = k.root; s->minor = k.minor;
+    s->altRoot = k.altRoot; s->altMinor = k.altMinor; s->pairSure = k.pairSure; s->altSure = k.altSure;
+    {
+        const auto mat = af::classifyMaterial (low, lr, k);
+        s->kind = (int) mat.kind;
+        if (mat.kind != af::Material::tonal)
+        {
+            const auto h = mat.kind == af::Material::oneShot ? af::detectHitPitch (mono, s->rate) : af::detectLoopHitPitch (low, lr);
+            if (h.valid()) { s->hitMidi = h.midi; s->detectedRoot = s->root = h.pitchClass(); s->detectedMinor = s->minor = false; s->keyConfidence = h.clarity; }
+            else s->kind = 0;
+        }
+    }
     int fr = -1; bool fm = false;
-    if (af::keyFromFilename (s->name.toStdString(), fr, fm)) { s->root = fr; s->minor = fm; s->keyFromName = true; s->keyConfidence = 1.0f; }
+    if (af::keyFromFilename (s->name.toStdString(), fr, fm)) { s->root = fr; s->minor = s->kind != 0 ? false : fm; s->keyFromName = true; s->keyConfidence = 1.0f; }
     if (s0->keyManual) { s->root = s0->root; s->minor = s0->minor; }
 
     af::TempoOptions to;
@@ -575,6 +611,22 @@ void AutoFindAudioProcessor::setSampleBpm (double bpm)
     sample = s;
 }
 
+keymath::ShiftPlan AutoFindAudioProcessor::samplePlan (const Sample& s) const
+{
+    if (s.kind != 0)
+        return keymath::planHit (s.root, juce::roundToInt (pSongRoot->load()), pSongMode->load() > 0.5f, pAnyNote->load() > 0.5f, juce::roundToInt (pNudge->load()));
+    return keymath::plan (s.root, s.minor, juce::roundToInt (pSongRoot->load()), pSongMode->load() > 0.5f,
+                          pRelative->load() > 0.5f, juce::roundToInt (pNudge->load()));
+}
+
+juce::String AutoFindAudioProcessor::hitWord (const juce::String& name)
+{
+    const auto n = name.toLowerCase();
+    for (auto* w : { "808", "kick", "clap", "snare", "rim", "tom", "perc", "conga", "bongo", "cowbell", "shaker", "hat" })
+        if (n.contains (w)) return juce::String (w).toUpperCase();
+    return "HIT";
+}
+
 afrender::LoopSpec AutoFindAudioProcessor::loopSpec (const Sample& s, double hostBpm) const
 {
     afrender::LoopSpec spec;
@@ -586,8 +638,7 @@ afrender::LoopSpec AutoFindAudioProcessor::loopSpec (const Sample& s, double hos
     for (double m : { 0.5, 2.0 })
         if (std::abs (std::log2 (s.bpm / (host * m))) + 0.05 < std::abs (std::log2 (s.bpm / best))) best = host * m;
     spec.hostBpm = best;
-    const auto p = keymath::plan (s.root, s.minor, juce::roundToInt (pSongRoot->load()), pSongMode->load() > 0.5f,
-                                  pRelative->load() > 0.5f, juce::roundToInt (pNudge->load()));
+    const auto p = samplePlan (s);
     spec.semis = songSet.load() && p.valid ? (float) p.total : (float) juce::roundToInt (pNudge->load());
     spec.formant = pVoice->load() > 0.5f;
     return spec;
@@ -598,7 +649,7 @@ juce::String AutoFindAudioProcessor::loopKey (const Sample& s, double hostBpm) c
     const auto sp = loopSpec (s, hostBpm);
     return juce::String::toHexString ((juce::pointer_sized_int) &s) + "|" + juce::String (s.root) + (s.minor ? "m" : "") + "|"
          + juce::String (sp.srcBpm, 3) + "|" + juce::String (sp.bars) + "|" + juce::String (sp.hostBpm, 2) + "|"
-         + juce::String (sp.semis) + "|" + juce::String ((int) sp.formant) + "|" + juce::String (sp.rate);
+         + juce::String (sp.semis) + "|" + juce::String ((int) sp.formant) + "|" + juce::String (sp.rate) + "|" + juce::String (s.kind);
 }
 
 void AutoFindAudioProcessor::renderIfNeeded()
@@ -613,13 +664,21 @@ void AutoFindAudioProcessor::renderIfNeeded()
     const auto spec = loopSpec (*s, host);
     Loop::Ptr l = new Loop();
     const auto src = afrender::resample (s->audio, s->rate, spec.rate);
-    if (afrender::renderLoop (src, spec, l->audio))
+    bool ok = false;
+    if (s->kind == 1)
+    {
+        // A one-shot: pitched only (no tempo, no loop). It doesn't play in place of the track; DRAG WAV OUT gives it.
+        afrender::renderOneShot (src, spec.rate, spec.semis, 1.0, spec.formant, l->audio);
+        ok = l->audio.getNumSamples() > 0;
+        l->oneShot = true;
+    }
+    else ok = afrender::renderLoop (src, spec, l->audio);
+    if (ok)
     {
         l->playBpm = spec.hostBpm; l->hostBpm = host > 0 ? host : spec.hostBpm;
-        l->beats = spec.bars * 4.0 * l->hostBpm / spec.hostBpm;
+        l->beats = juce::jmax (1.0, spec.bars * 4.0 * l->hostBpm / spec.hostBpm);
         l->rate = spec.rate; l->bars = spec.bars; l->semis = spec.semis; l->key = key;
-        const auto p = keymath::plan (s->root, s->minor, juce::roundToInt (pSongRoot->load()), pSongMode->load() > 0.5f,
-                                      pRelative->load() > 0.5f, juce::roundToInt (pNudge->load()));
+        const auto p = samplePlan (*s);
         l->targetRoot = s->root >= 0 ? keymath::wrap12 (s->root + (int) spec.semis) : -1;
         l->targetMinor = s->minor;
         juce::ignoreUnused (p);
@@ -681,17 +740,15 @@ juce::File AutoFindAudioProcessor::exportLoop (juce::String& error, const juce::
     const auto folder = folderIn == juce::File() ? exportFolder() : folderIn;
     if (! folder.createDirectory()) { error = "CAN'T WRITE TO " + folder.getFullPathName().toUpperCase(); return {}; }
     juce::String name = s->name + " - " + (l->targetRoot >= 0 ? keymath::fileKeyName (l->targetRoot, l->targetMinor) : juce::String ("same key"))
-                        + " " + juce::String (juce::roundToInt (l->playBpm)) + " BPM";
+                        + (l->oneShot ? juce::String() : " " + juce::String (juce::roundToInt (l->playBpm)) + " BPM");
     name = juce::File::createLegalFileName (name);
     auto f = folder.getChildFile (name + ".wav");
     f.deleteFile();
     // Two passes of the loop: easy to see it loops in the DAW, and it's still exactly whole bars.
-    juce::AudioBuffer<float> two (l->audio.getNumChannels(), l->audio.getNumSamples() * 2);
+    const int passes = l->oneShot ? 1 : 2;
+    juce::AudioBuffer<float> two (l->audio.getNumChannels(), l->audio.getNumSamples() * passes);
     for (int c = 0; c < two.getNumChannels(); ++c)
-    {
-        two.copyFrom (c, 0, l->audio, c, 0, l->audio.getNumSamples());
-        two.copyFrom (c, l->audio.getNumSamples(), l->audio, c, 0, l->audio.getNumSamples());
-    }
+        for (int k = 0; k < passes; ++k) two.copyFrom (c, k * l->audio.getNumSamples(), l->audio, c, 0, l->audio.getNumSamples());
     juce::WavAudioFormat wav;
     std::unique_ptr<juce::OutputStream> os (f.createOutputStream());
     if (os == nullptr) { error = "CAN'T WRITE " + f.getFileName().toUpperCase(); return {}; }
@@ -715,6 +772,9 @@ void AutoFindAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
         t.setProperty ("root", f.root, nullptr); t.setProperty ("minor", f.minor, nullptr);
         t.setProperty ("confidence", f.confidence, nullptr); t.setProperty ("bpm", f.bpm, nullptr);
         t.setProperty ("manual", f.manual, nullptr);
+        t.setProperty ("isHit", f.isHit, nullptr); t.setProperty ("hitMidi", f.hitMidi, nullptr);
+        t.setProperty ("altRoot", f.altRoot, nullptr); t.setProperty ("altMinor", f.altMinor, nullptr);
+        t.setProperty ("pairSure", f.pairSure, nullptr); t.setProperty ("altSure", f.altSure, nullptr);
         juce::String ch; for (float v : f.chroma) ch << juce::String (v, 3) << " ";
         t.setProperty ("chroma", ch.trim(), nullptr);
         juce::String pr; for (float v : f.prob) pr << juce::String (v, 4) << " ";
@@ -767,6 +827,9 @@ void AutoFindAudioProcessor::setStateInformation (const void* data, int sizeInBy
         f.root = track.getProperty ("root"); f.minor = track.getProperty ("minor");
         f.confidence = track.getProperty ("confidence"); f.bpm = track.getProperty ("bpm");
         f.manual = track.getProperty ("manual"); f.tonality = 1.0f;
+        f.isHit = track.getProperty ("isHit", false); f.hitMidi = track.getProperty ("hitMidi", -1.0);
+        f.altRoot = track.getProperty ("altRoot", -1); f.altMinor = track.getProperty ("altMinor", false);
+        f.pairSure = track.getProperty ("pairSure", 0.0f); f.altSure = track.getProperty ("altSure", 0.0f);
         auto ch = juce::StringArray::fromTokens (track.getProperty ("chroma").toString(), " ", "");
         for (int i = 0; i < 12 && i < ch.size(); ++i) f.chroma[(size_t) i] = ch[i].getFloatValue();
         auto pr = juce::StringArray::fromTokens (track.getProperty ("prob").toString(), " ", "");
@@ -776,7 +839,7 @@ void AutoFindAudioProcessor::setStateInformation (const void* data, int sizeInBy
         heardTrack = f;
         if (f.manual) { heardTrack.root = track.getProperty ("heardRoot", -1); heardTrack.minor = track.getProperty ("heardMinor", false); heardTrack.manual = false; }
         listening[trackTarget] = f;
-        trackRootA = f.root; trackMinorA = f.minor;
+        trackRootA = f.root; trackMinorA = f.minor; trackHitA = f.isHit;
         learning[trackTarget] = false;   // a saved session already knows its track
     }
     if (smp.isValid())

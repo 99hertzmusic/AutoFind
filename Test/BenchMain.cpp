@@ -38,6 +38,43 @@ int main (int argc, char** argv)
         }
         return 0;
     }
+    if (argc > 3 && juce::String (argv[1]) == "material")
+    {
+        auto list = bench::readList (juce::File (juce::String (argv[2])));
+        juce::StringArray out; std::mutex m; std::atomic<size_t> next { 0 };
+        auto work = [&]
+        {
+            for (size_t i; (i = next++) < list.size();)
+            {
+                std::vector<float> mono; double rate;
+                if (! bench::loadMono (juce::File (list[i].path), mono, rate, 30.0)) continue;
+                double lr; auto low = af::downsample (mono.data(), (int) mono.size(), rate, lr);
+                const auto k = af::detectKey (low, lr);
+                const auto mt = af::classifyMaterial (low, lr, k);
+                juce::String l; l << list[i].cat << "\t" << (int) mt.kind << "\t" << mt.hitShare << "\t" << mt.strongNotes << "\t" << k.tonality << "\t" << mt.onsetsPerSecond << "\t" << mt.seconds << "\t" << af::detectLoopHitPitch (low, lr).clarity;
+                const std::lock_guard<std::mutex> g (m); out.add (l);
+            }
+        };
+        std::vector<std::thread> pool; for (int t = 0; t < 12; ++t) pool.emplace_back (work); for (auto& t : pool) t.join();
+        juce::File (juce::String (argv[3])).replaceWithText (out.joinIntoString ("\n") + "\n");
+        return 0;
+    }
+    if (argc > 3 && juce::String (argv[1]) == "hits")
+    {
+        std::vector<bench::HitVariant> v;
+        auto add = [&] (const char* n, double skip, int harm, double body, float flat = 0.0f) { af::HitOptions o; o.skipMs = skip; o.harmonics = harm; o.maxBodyMs = body; o.flatten = flat; v.push_back ({ n, o }); };
+        add ("default", af::HitOptions().skipMs, af::HitOptions().harmonics, af::HitOptions().maxBodyMs, af::HitOptions().flatten);
+        { af::HitOptions o; o.maxHz = 500; v.push_back ({ "max 500 Hz", o }); }
+        { af::HitOptions o; o.maxHz = 700; v.push_back ({ "max 700 Hz", o }); }
+        { af::HitOptions o; o.maxHz = 350; v.push_back ({ "max 350 Hz", o }); }
+        add ("flatten 0.5", 30, 6, 900, 0.5f); add ("flatten 1", 30, 6, 900, 1.0f); add ("flatten 0.5 skip 50", 50, 6, 900, 0.5f);
+        add ("flatten 0.5 body 1500", 30, 6, 1500, 0.5f); add ("flatten 0.7 3 harm", 30, 3, 900, 0.7f);
+        add ("skip 10 ms", 10, 6, 900); add ("skip 60 ms", 60, 6, 900); add ("skip 100 ms", 100, 6, 900);
+        add ("1 harmonic", 30, 1, 900); add ("3 harmonics", 30, 3, 900); add ("body 300 ms", 30, 6, 300);
+        const auto md = bench::runHits (juce::File (juce::String (argv[2])), v, juce::File (juce::String (argv[3])));
+        std::printf ("%s\n", md.toRawUTF8());
+        return 0;
+    }
     if (argc > 3 && juce::String (argv[1]) == "chroma")
     {
         // chroma list.tsv out.tsv : path root minor cat full[12] bass[12]
