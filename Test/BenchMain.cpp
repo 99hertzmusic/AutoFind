@@ -75,6 +75,64 @@ int main (int argc, char** argv)
         std::printf ("%s\n", md.toRawUTF8());
         return 0;
     }
+    if (argc > 3 && juce::String (argv[1]) == "peaks")
+    {
+        // peaks list.tsv out.bin [maxSeconds]: per file: path, rate, hop, frames of (energy, n, n x (freq, mag)) as float32
+        auto list = bench::readList (juce::File (juce::String (argv[2])));
+        const double maxSecs = argc > 4 ? juce::String (argv[4]).getDoubleValue() : 60.0;
+        std::vector<juce::MemoryBlock> blocks (list.size());
+        std::atomic<size_t> next { 0 };
+        auto work = [&]
+        {
+            for (size_t i; (i = next++) < list.size();)
+            {
+                std::vector<float> mono; double rate;
+                juce::MemoryOutputStream os (blocks[i], false);
+                if (! bench::loadMono (juce::File (list[i].path), mono, rate, maxSecs)) { os.writeInt (-1); continue; }
+                double lr; auto low = af::downsample (mono.data(), (int) mono.size(), rate, lr);
+                std::vector<std::vector<std::pair<float, float>>> fr; std::vector<float> en; double hop;
+                af::keyFramePeaks (low, lr, fr, en, hop);
+                os.writeInt ((int) i); os.writeFloat ((float) lr); os.writeFloat ((float) hop); os.writeFloat ((float) ((double) mono.size() / rate)); os.writeInt ((int) fr.size());
+                for (size_t f = 0; f < fr.size(); ++f)
+                {
+                    os.writeFloat (en[f]); os.writeInt ((int) fr[f].size());
+                    for (auto& p : fr[f]) { os.writeFloat (p.first); os.writeFloat (p.second); }
+                }
+            }
+        };
+        std::vector<std::thread> pool; for (int t = 0; t < 12; ++t) pool.emplace_back (work); for (auto& t : pool) t.join();
+        juce::FileOutputStream fo { juce::File (juce::String (argv[3])) }; fo.setPosition (0); fo.truncate();
+        for (auto& b : blocks) fo.write (b.getData(), b.getSize());
+        return 0;
+    }
+    if (argc > 3 && juce::String (argv[1]) == "frames")
+    {
+        // frames list.tsv out.bin [maxSeconds]: per file: index, T, T x 27 model inputs, 24 scores, root, minor (float32 / int32)
+        auto list = bench::readList (juce::File (juce::String (argv[2])));
+        const double maxSecs = argc > 4 ? juce::String (argv[4]).getDoubleValue() : 60.0;
+        std::vector<juce::MemoryBlock> blocks (list.size());
+        std::atomic<size_t> next { 0 };
+        auto work = [&]
+        {
+            for (size_t i; (i = next++) < list.size();)
+            {
+                std::vector<float> mono; double rate;
+                juce::MemoryOutputStream os (blocks[i], false);
+                if (list[i].root < 0 || ! bench::loadMono (juce::File (list[i].path), mono, rate, maxSecs)) continue;
+                double lr; auto low = af::downsample (mono.data(), (int) mono.size(), rate, lr);
+                std::vector<af::KeyFrame> fr; af::KeyOptions o; o.frameDump = &fr;
+                const auto k = af::detectKey (low, lr, o);
+                os.writeInt ((int) i); os.writeInt ((int) fr.size());
+                for (auto& row : fr) for (float v : row) os.writeFloat (v);
+                for (float v : k.scores) os.writeFloat (v);
+                os.writeInt (k.root); os.writeInt (k.minor ? 1 : 0);
+            }
+        };
+        std::vector<std::thread> pool; for (int t = 0; t < 12; ++t) pool.emplace_back (work); for (auto& t : pool) t.join();
+        juce::FileOutputStream fo { juce::File (juce::String (argv[3])) }; fo.setPosition (0); fo.truncate();
+        for (auto& b : blocks) fo.write (b.getData(), b.getSize());
+        return 0;
+    }
     if (argc > 3 && juce::String (argv[1]) == "chroma")
     {
         // chroma list.tsv out.tsv : path root minor cat full[12] bass[12]
@@ -99,6 +157,10 @@ int main (int argc, char** argv)
                 for (float v : k.chords) l << "\t" << juce::String (v, 4);
                 for (float v : k.roots) l << "\t" << juce::String (v, 4);
                 l << "\t" << juce::String ((double) mono.size() / rate, 2);
+                for (float v : k.salience) l << "\t" << juce::String (v, 6);
+                for (float v : k.roots) l << "\t" << juce::String (v, 6);   // full precision for the model check
+                for (float v : k.scores) l << "\t" << juce::String (v, 6);
+                l << "\t" << k.root << "\t" << (int) k.minor << "\t" << k.altRoot << "\t" << (int) k.altMinor;
                 const std::lock_guard<std::mutex> g (m); out.add (l);
             }
         };
@@ -117,12 +179,12 @@ int main (int argc, char** argv)
     if (mode == "tempo") { tv = sweepTempoVariants(); kv.clear(); }
     else
     {
-        kv.push_back ({ "AutoFind 1.0.1 (audio only)", af::KeyOptions() });
-        { af::KeyOptions o; o.profile = af::profLoopsV1; kv.push_back ({ "AutoFind 1.0.0 (audio only, before)", o }); }
+        kv.push_back ({ "AutoFind 1.2.0 (audio only)", af::KeyOptions() });
+        { af::KeyOptions o; o.profile = af::profLoopsV1; kv.push_back ({ "AutoFind 1.0.0 linear model (audio only, on the fixed chroma)", o }); }
         { af::KeyOptions o; o.profile = af::profEdma; kv.push_back ({ "baseline: same chroma + EDMA profile (Faraldo / Essentia)", o }); }
         { af::KeyOptions o; o.profile = af::profTemperley; kv.push_back ({ "baseline: same chroma + Temperley profile", o }); }
         { af::KeyOptions o; o.profile = af::profKrumhansl; kv.push_back ({ "baseline: same chroma + Krumhansl profile", o }); }
-        kv.push_back ({ "AutoFind 1.0.1 + key in the file name (drop mode)", af::KeyOptions(), true });
+        kv.push_back ({ "AutoFind 1.2.0 + key in the file name (drop mode)", af::KeyOptions(), true });
         tv.push_back ({ "audio only", af::TempoOptions(), false, false });
         tv.push_back ({ "audio + loop length", af::TempoOptions(), true, false });
         tv.push_back ({ "audio + loop length + file name", af::TempoOptions(), true, true });

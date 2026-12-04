@@ -137,8 +137,98 @@ std::vector<float> downsample (const float* x, int n, double sr, double& outRate
     return y;
 }
 
+namespace
+{
+// 1.2 key model (KeyModel.h): for each candidate home note k, every frame's note-salience and bass-root chromas are rotated
+// so k comes first and made to sum to 1 (minus 1/12); two 1-D convolutions run over time, the result is pooled (mean
+// weighted by loudness + max) and a small network gives a major and a minor score. Five nets, averaged. The same
+// weights judge every candidate, so the model is the same in every key. Mirrors scripts/keymodel/seqmodel.py exactly.
+void sequenceScores (const std::vector<KeyFrame>& X, std::array<float, 24>& out)
+{
+    using namespace keymodel;
+    const int T = (int) X.size();
+    std::vector<float> z ((size_t) T * numIn), h1 ((size_t) T * numHidden), h2 ((size_t) T * numHidden);
+    out.fill (0.0f);
+    for (int k = 0; k < 12; ++k)
+    {
+        for (int t = 0; t < T; ++t)
+        {
+            const auto& x = X[(size_t) t];
+            float* zt = z.data() + (size_t) t * numIn;
+            const float v = x[26];
+            for (int b = 0; b < 2; ++b)
+            {
+                float sum = 0;
+                for (int i = 0; i < 12; ++i) sum += x[(size_t) (b * 12 + (i + k) % 12)];
+                const float d = std::max (sum, 1e-6f);
+                for (int i = 0; i < 12; ++i) zt[b * 12 + i] = (x[(size_t) (b * 12 + (i + k) % 12)] / d - 1.0f / 12.0f) * v;
+            }
+            zt[24] = x[24]; zt[25] = x[25]; zt[26] = x[26];
+        }
+        float sMaj = 0, sMin = 0;
+        for (int n = 0; n < numNets; ++n)
+        {
+            const auto& N = net (n);
+            for (int t = 0; t < T; ++t)
+                for (int o = 0; o < numHidden; ++o)
+                {
+                    float a = N.c1b[o];
+                    for (int j = 0; j < kernel1; ++j)
+                    {
+                        const int u = t + j - kernel1 / 2;
+                        if (u < 0 || u >= T) continue;
+                        const float* zu = z.data() + (size_t) u * numIn;
+                        for (int i = 0; i < numIn; ++i) a += N.c1w[o][i][j] * zu[i];
+                    }
+                    h1[(size_t) t * numHidden + (size_t) o] = std::max (0.0f, a);
+                }
+            for (int t = 0; t < T; ++t)
+                for (int o = 0; o < numHidden; ++o)
+                {
+                    float a = N.c2b[o];
+                    for (int j = 0; j < kernel2; ++j)
+                    {
+                        const int u = t + j - kernel2 / 2;
+                        if (u < 0 || u >= T) continue;
+                        const float* hu = h1.data() + (size_t) u * numHidden;
+                        for (int i = 0; i < numHidden; ++i) a += N.c2w[o][i][j] * hu[i];
+                    }
+                    h2[(size_t) t * numHidden + (size_t) o] = std::max (0.0f, a);
+                }
+            float pooled[2 * numHidden];
+            float wsum = 0;
+            for (int t = 0; t < T; ++t) wsum += X[(size_t) t][26] * std::max (0.0f, X[(size_t) t][24]);
+            for (int o = 0; o < numHidden; ++o)
+            {
+                float m = 0, mx = -1e30f;
+                for (int t = 0; t < T; ++t)
+                {
+                    const float v = X[(size_t) t][26], hv = h2[(size_t) t * numHidden + (size_t) o];
+                    m += hv * v * std::max (0.0f, X[(size_t) t][24]);
+                    mx = std::max (mx, v > 0 ? hv : -1e4f);
+                }
+                pooled[o] = m / std::max (wsum, 1e-6f);
+                pooled[numHidden + o] = mx;
+            }
+            float g[numHidden];
+            for (int o = 0; o < numHidden; ++o)
+            {
+                float a = N.g1b[o];
+                for (int i = 0; i < 2 * numHidden; ++i) a += N.g1w[o][i] * pooled[i];
+                g[o] = std::max (0.0f, a);
+            }
+            float a0 = N.g2b[0], a1 = N.g2b[1];
+            for (int i = 0; i < numHidden; ++i) { a0 += N.g2w[0][i] * g[i]; a1 += N.g2w[1][i] * g[i]; }
+            sMaj += a0; sMin += a1;
+        }
+        out[(size_t) k] = sMaj / numNets;
+        out[(size_t) k + 12] = sMin / numNets;
+    }
+}
+} // namespace
+
 KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<float, 12>& bass, const KeyOptions& o,
-                         const std::array<float, 12>& roots)
+                         const std::array<float, 12>& roots, const std::array<float, 12>& salience, const std::vector<KeyFrame>* frames)
 {
     KeyResult r;
     std::array<float, 12> c {};
@@ -154,45 +244,12 @@ KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<flo
     float mc = *std::max_element (c.begin(), c.end());
     for (int i = 0; i < 12; ++i) r.chroma[(size_t) i] = c[(size_t) i] / mc;
 
-    if (o.profile == profLoops)
     {
-        // 1.0.1: five tiny networks (KeyModel.h) score each of the 24 keys from the full chroma + the bass-root chroma,
-        // rotated so the candidate home note comes first (so every key is judged the same way).
-        auto centred = [] (const std::array<float, 12>& a, int k, float* out)
-        {
-            float sum = 0; for (float v : a) sum += v;
-            const float d = sum > 0 ? sum : 1.0f;
-            float mean = 0;
-            for (int i = 0; i < 12; ++i) { out[i] = a[(size_t) ((i + k) % 12)] / d; mean += out[i]; }
-            mean /= 12.0f;
-            for (int i = 0; i < 12; ++i) out[i] -= mean;
-        };
-        std::array<float, 12> rt {};
-        float mr = 0; for (float v : roots) mr = std::max (mr, v);
-        for (int i = 0; i < 12; ++i) rt[(size_t) i] = mr > 0 ? roots[(size_t) i] / mr : 0.0f;
-        for (int k = 0; k < 12; ++k)
-        {
-            float x[keymodel::numIn];
-            centred (r.full, k, x); centred (rt, k, x + 12);
-            float sMaj = 0, sMin = 0;
-            for (int n = 0; n < keymodel::numNets; ++n)
-            {
-                const auto& N = keymodel::net (n);
-                float h[keymodel::numHidden];
-                for (int j = 0; j < keymodel::numHidden; ++j)
-                {
-                    float a = N.b1[j];
-                    for (int i = 0; i < keymodel::numIn; ++i) a += x[i] * N.w1[i][j];
-                    h[j] = std::max (0.0f, a);
-                }
-                float a0 = N.b2[0], a1 = N.b2[1];
-                for (int j = 0; j < keymodel::numHidden; ++j) { a0 += h[j] * N.w2[j][0]; a1 += h[j] * N.w2[j][1]; }
-                sMaj += a0; sMin += a1;
-            }
-            r.scores[(size_t) k] = sMaj / keymodel::numNets;
-            r.scores[(size_t) k + 12] = sMin / keymodel::numNets;
-        }
+        float ms = 0; for (float v : salience) ms = std::max (ms, v);
+        for (int i = 0; i < 12; ++i) r.salience[(size_t) i] = ms > 0 ? salience[(size_t) i] / ms : r.full[(size_t) i];
     }
+    const bool useModel = o.profile == profLoops && frames != nullptr && ! frames->empty();
+    if (useModel) sequenceScores (*frames, r.scores);
     else if (o.profile == profLoopsV1)
     {
         // 1.0.0: rotation-equivariant linear key model (multinomial logistic regression) on the full chroma, fitted on 513
@@ -212,7 +269,7 @@ KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<flo
             r.scores[(size_t) k] = a; r.scores[(size_t) k + 12] = b;
         }
     }
-    else if (o.profile == profMix)
+    else if (o.profile == profMix || o.profile == profLoops)
     {
         // Sum of the EDM profiles and Temperley (they disagree in different places).
         std::array<float, 24> s {};
@@ -226,7 +283,7 @@ KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<flo
 
     int best = 0;
     for (int k = 1; k < 24; ++k) if (r.scores[(size_t) k] > r.scores[(size_t) best]) best = k;
-    if (o.profile == profLoops)
+    if (useModel)
     {
         // Pick the PAIR first (a major key and its relative minor share every note, and shift the same), then which of
         // the two is home, with a small lean to major: the training loops are mostly minor (chosen on validation loops).
@@ -262,7 +319,7 @@ KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<flo
     r.minor = best >= 12;
     // Probabilities (softmax) for the key wheel; the loops model's scores are log-odds already, correlations are scaled.
     {
-        const float scale = (o.profile == profLoops || o.profile == profLoopsV1) ? 1.0f : 12.0f;
+        const float scale = (useModel || o.profile == profLoopsV1) ? 1.0f : 12.0f;
         float mx = r.scores[(size_t) best] * scale, z = 0;
         for (int k = 0; k < 24; ++k) { r.prob[(size_t) k] = std::exp (r.scores[(size_t) k] * scale - mx); z += r.prob[(size_t) k]; }
         for (auto& p : r.prob) p /= z;
@@ -279,7 +336,7 @@ KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<flo
         int ap = -1;
         for (int k = 0; k < 12; ++k) if (k != bp && (ap < 0 || pp[(size_t) k] > pp[(size_t) ap])) ap = k;
         r.pairSure = pp[(size_t) bp]; r.altSure = pp[(size_t) ap];
-        const float lean = o.profile == profLoops ? keymodel::majorBias : 0.0f;
+        const float lean = useModel ? keymodel::majorBias : 0.0f;
         const int am = 12 + (ap + 9) % 12;
         if (r.scores[(size_t) ap] + lean > r.scores[(size_t) am]) { r.altRoot = ap; r.altMinor = false; }
         else { r.altRoot = (ap + 9) % 12; r.altMinor = true; }
@@ -288,6 +345,18 @@ KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<flo
     r.confidence = juce::jlimit (0.0f, 1.0f, r.prob[(size_t) best] + r.prob[(size_t) rel]) * juce::jmin (1.0f, r.tonality * 1.5f);
     (void) second;
     return r;
+}
+
+void keyFramePeaks (const std::vector<float>& mono, double rate, std::vector<std::vector<std::pair<float, float>>>& out,
+                    std::vector<float>& energy, double& hopSeconds)
+{
+    const KeyOptions o;
+    const int order = rate > 16000 ? 14 : 13;
+    std::vector<std::vector<Peak>> frames;
+    framePeaks (mono, rate, order, (1 << order) / 4, o.minHz, o.maxHz, 60, frames, energy);
+    hopSeconds = (double) ((1 << order) / 4) / rate;
+    out.clear();
+    for (auto& f : frames) { out.emplace_back(); for (auto& p : f) out.back().push_back ({ p.freq, p.mag }); }
 }
 
 KeyResult detectKey (const std::vector<float>& mono, double rate, const KeyOptions& o)
@@ -323,11 +392,20 @@ KeyResult detectKey (const std::vector<float>& mono, double rate, const KeyOptio
     r.tuningCents = (float) tuning;
     const double ref = 440.0 * std::pow (2.0, tuning / 1200.0);
 
-    std::array<double, 12> full {}, bass {}, start {}, end {}, lowest {}, roots {};
+    std::array<double, 12> full {}, bass {}, start {}, end {}, lowest {}, roots {}, salience {};
     std::array<double, 24> chords {};
+    std::vector<double> sal, salOut;
     const double hopSecs = (double) ((1 << order) / 4) / rate, startSecs = 1.3;
+    std::vector<KeyFrame> seq;   // the key model's input, one row per frame
+    seq.reserve (frames.size());
+    float prevE = 0.0f;
     for (size_t f = 0; f < frames.size(); ++f)
     {
+        seq.emplace_back();
+        auto& row = seq.back();
+        row.fill (0.0f);
+        const float ePrev = prevE;
+        prevE = energy[f];
         if (energy[f] < emax * 1e-4f || frames[f].empty()) continue;   // silent frame
         std::array<double, 12> fc {}, bc {};
         float pmax = 0;
@@ -366,10 +444,10 @@ KeyResult detectKey (const std::vector<float>& mono, double rate, const KeyOptio
             const double w = std::sqrt (pk[i].mag / pmax) * std::pow (std::cos (pi * (semis - std::round (semis))), 2.0);
             rc[(size_t) (((int) std::round (semis) % 12 + 12) % 12)] += w;
         }
-        for (size_t pi = 0; pi < pk.size(); ++pi)
+        for (size_t q = 0; q < pk.size(); ++q)
         {
-            const auto& p = pk[pi];
-            const double m = (o.compress ? std::sqrt (p.mag / pmax) : p.mag / pmax) * hw[pi];
+            const auto& p = pk[q];
+            const double m = (o.compress ? std::sqrt (p.mag / pmax) : p.mag / pmax) * hw[q];
             for (int h = 1; h <= o.harmonics; ++h)
             {
                 const double f0 = p.freq / h;
@@ -383,8 +461,61 @@ KeyResult detectKey (const std::vector<float>& mono, double rate, const KeyOptio
                 if (f0 <= o.bassMaxHz && h == 1) bc[(size_t) pc] += w;
             }
         }
+        // 1.2: note salience. Each peak taken as a fundamental scores its own level plus its harmonics (2..6) found in the
+        // frame; a peak that is itself a harmonic of a stronger note mostly belongs to that note (its 3rd harmonic would
+        // otherwise vote for the fifth). Closer to "which notes are playing" than raw peaks.
+        std::array<double, 12> sc {};
+        {
+            const size_t n = pk.size();
+            sal.assign (n, 0.0); salOut.assign (n, 0.0);
+            for (size_t i = 0; i < n; ++i)
+            {
+                if (pk[i].freq < o.minHz || pk[i].freq > 2000.0f) continue;
+                double tot = std::sqrt ((double) pk[i].mag / pmax);
+                double g = 1.0;
+                for (int k = 2; k <= 6; ++k)
+                {
+                    g *= 0.8;
+                    const double target = (double) k * pk[i].freq;
+                    double best = -1.0;
+                    for (size_t j = 0; j < n; ++j)
+                        if (std::abs ((double) pk[j].freq / target - 1.0) < 0.015) best = std::max (best, std::sqrt ((double) pk[j].mag / pmax));
+                    if (best >= 0.0) tot += g * best;
+                }
+                sal[i] = tot;
+            }
+            for (size_t i = 0; i < n; ++i)
+            {
+                salOut[i] = sal[i];
+                for (int k = 2; k <= 6; ++k)
+                {
+                    const double t = (double) pk[i].freq / k;
+                    if (t < o.minHz) break;
+                    bool found = false;
+                    for (size_t j = 0; j < n && ! found; ++j)
+                        if (std::abs ((double) pk[j].freq / t - 1.0) < 0.015 && sal[j] >= sal[i]) found = true;
+                    if (found) { salOut[i] *= (k == 3 || k == 5 || k == 6) ? 0.25 : 0.5; break; }
+                }
+                const double semis = 12.0 * std::log2 (std::max (1.0, (double) pk[i].freq) / ref) + 9.0;
+                const double nearest = std::round (semis);
+                sc[(size_t) (((int) nearest % 12 + 12) % 12)] += salOut[i] * std::pow (std::cos (pi * (semis - nearest)), 2.0);
+            }
+        }
         // Each frame counts by its loudness (louder parts say more), but compressed so quiet sections still count.
         const double fw = std::pow (energy[f] / emax, 0.25);
+        { double ms = 0; for (double v : sc) ms = std::max (ms, v); if (ms > 0) for (int i = 0; i < 12; ++i) salience[(size_t) i] += fw * sc[(size_t) i] / ms; }
+        {
+            double ms = 0, mr0 = 0;
+            for (int i = 0; i < 12; ++i) { ms = std::max (ms, sc[(size_t) i]); mr0 = std::max (mr0, rc[(size_t) i]); }
+            for (int i = 0; i < 12; ++i)
+            {
+                row[(size_t) i] = ms > 0 ? (float) (sc[(size_t) i] / ms) : 0.0f;
+                row[(size_t) (12 + i)] = mr0 > 0 ? (float) (rc[(size_t) i] / mr0) : 0.0f;
+            }
+            row[24] = (float) fw;
+            row[25] = (float) std::min (3.0, std::max (0.0, std::log (((double) energy[f] + 1e-12) / ((double) ePrev + 1e-12))));
+            row[26] = 1.0f;
+        }
         double mf = 0, mb = 0;
         double mr = 0;
         for (int i = 0; i < 12; ++i) { mf = std::max (mf, fc[(size_t) i]); mb = std::max (mb, bc[(size_t) i]); mr = std::max (mr, rc[(size_t) i]); }
@@ -421,16 +552,17 @@ KeyResult detectKey (const std::vector<float>& mono, double rate, const KeyOptio
     }
     std::array<float, 12> F {}, B {};
     for (int i = 0; i < 12; ++i) { F[(size_t) i] = (float) full[(size_t) i]; B[(size_t) i] = (float) bass[(size_t) i]; }
-    std::array<float, 12> Rt {};
-    for (int i = 0; i < 12; ++i) Rt[(size_t) i] = (float) roots[(size_t) i];
-    r = keyFromChroma (F, B, o, Rt);
+    std::array<float, 12> Rt {}, Sl {};
+    for (int i = 0; i < 12; ++i) { Rt[(size_t) i] = (float) roots[(size_t) i]; Sl[(size_t) i] = (float) salience[(size_t) i]; }
+    r = keyFromChroma (F, B, o, Rt, Sl, &seq);
+    if (o.frameDump != nullptr) *o.frameDump = seq;
     r.tuningCents = (float) tuning;
     auto norm = [] (const std::array<double, 12>& a, std::array<float, 12>& out)
     {
         const double m = *std::max_element (a.begin(), a.end());
         for (int i = 0; i < 12; ++i) out[(size_t) i] = m > 0 ? (float) (a[(size_t) i] / m) : 0.0f;
     };
-    norm (start, r.start); norm (end, r.end); norm (lowest, r.lowest); norm (roots, r.roots);
+    norm (start, r.start); norm (end, r.end); norm (lowest, r.lowest); norm (roots, r.roots); norm (salience, r.salience);
     { const double m = *std::max_element (chords.begin(), chords.end()); for (int i = 0; i < 24; ++i) r.chords[(size_t) i] = m > 0 ? (float) (chords[(size_t) i] / m) : 0.0f; }
     return r;
 }

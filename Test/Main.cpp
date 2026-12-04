@@ -230,6 +230,29 @@ static void detectionTests()
     check (rel == (int) cases.size(), "every cadence found (or its relative): " + juce::String (rel) + " / " + juce::String ((int) cases.size()));
     check (exact >= (int) cases.size() - 3, "exact key on most cadences: " + juce::String (exact) + " / " + juce::String ((int) cases.size()));
 
+    // 1.2 key model: the C++ network gives exactly what the Python reference gives (scripts/keymodel/golden.py) for a fixed
+    // synthetic frame sequence, so the shipped weights are the trained ones.
+    {
+        std::vector<af::KeyFrame> fr (24);
+        for (int t = 0; t < 24; ++t)
+        {
+            auto& row = fr[(size_t) t]; row.fill (0.0f);
+            if (t % 7 == 3) continue;
+            for (int i = 0; i < 12; ++i)
+            {
+                row[(size_t) i] = (float) (0.5 + 0.5 * std::sin (0.7 * t + 1.3 * i));
+                row[(size_t) (12 + i)] = (float) std::max (0.0, std::sin (0.9 * t + 2.1 * i));
+            }
+            row[24] = (float) (0.6 + 0.3 * std::sin (0.5 * t)); row[25] = t % 4 == 0 ? 1.5f : 0.0f; row[26] = 1.0f;
+        }
+        std::array<float, 12> ones; ones.fill (1.0f);
+        const auto k = af::keyFromChroma (ones, ones, af::KeyOptions(), ones, ones, &fr);
+        static const float want[24] = { -2.544249f, -2.627741f, -2.522964f, -2.809431f, -2.015007f, -2.474565f, -2.695739f, -2.924058f, -2.149660f, -2.511810f, -2.400218f, -2.668543f,
+                                         -1.363573f, -1.258355f, -1.200866f, -1.705727f, -1.199955f, -1.445425f, -1.216496f, -1.571532f, -1.378386f, -1.034583f, -1.155334f, -1.975581f };
+        float worst = 0; for (int i = 0; i < 24; ++i) worst = std::max (worst, std::abs (k.scores[(size_t) i] - want[i]));
+        check (k.root == 9 && k.minor && worst < 1e-4f, "key model = Python reference (largest score difference " + juce::String (worst, 7) + ")");
+    }
+
     // Tuning: a whole progression 30 cents sharp is still the same key, and the tuning is measured.
     {
         auto prog = minorCadence (9);

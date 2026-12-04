@@ -2,8 +2,9 @@
 // AutoFind: key + tempo detection. Pure maths on a mono buffer (no JUCE audio classes), so the same code runs on the
 // LEARN worker, on dropped files and in the benchmark. Not real-time: never call it on the audio thread.
 //
-// KEY: tuning-corrected pitch-class profile (chroma) from spectral peaks, with a separate bass chroma (the bass line
-// tells you the root far more often than the top line), correlated against EDM-tuned key profiles.
+// KEY: tuning-corrected spectral peaks per ~0.37 s frame -> a note-salience chroma (harmonics credited to their note) and a
+// bass-root chroma (the bass line tells you the home note far more often than the top line) -> a small sequence network
+// (KeyModel.h, 1.2) that scores all 24 keys the same way, key pair first, then major vs relative minor.
 // TEMPO: spectral-flux onset envelope -> autocorrelation -> comb over 60..200 BPM with a 70-180 prior; a dropped loop
 // also snaps to whole bars of its length, and a BPM in the file name wins if the audio agrees.
 #include <array>
@@ -33,6 +34,7 @@ struct KeyOptions
     bool compress = true;       // sqrt of peak magnitudes (quieter notes count more)
     float harmonicCut = 1.0f;   // a peak that sits on the 3rd / 5th / 6th / 7th harmonic of a lower peak counts this much (1 = off)
     float harmonicRatio = 0.1f; // ... if that lower peak is at least this loud relative to it
+    std::vector<std::array<float, 27>>* frameDump = nullptr;   // dev / benchmark: receives the key model's per-frame input
 };
 
 struct KeyResult
@@ -49,6 +51,7 @@ struct KeyResult
     int altRoot = -1; bool altMinor = false;
     float pairSure = 0.0f, altSure = 0.0f;   // probability of each guess's pair
     std::array<float, 12> full {}, bass {};   // the two raw chromas (each 0..1) before they're combined
+    std::array<float, 12> salience {};   // 1.2: note salience (harmonics credited to their note), 0..1
     std::array<float, 12> start {}, end {}, lowest {}, roots {};   // roots: bass notes (< 400 Hz) with harmonics given back to their fundamental
     std::array<float, 24> chords {};   // how long each triad sounds (major C..B, then minor C..B)
       // chroma of the first / last ~1.3 s (a loop usually starts on its home chord)
@@ -102,9 +105,19 @@ MaterialInfo classifyMaterial (const std::vector<float>& mono, double rate, cons
 // A drum loop's pitch: the pitch of its most prominent pitched hits (usually the kick).
 HitResult detectLoopHitPitch (const std::vector<float>& mono, double rate);
 
+// Dev / benchmark only: the spectral peaks detectKey works from (freq Hz, magnitude per frame) + each frame's energy.
+void keyFramePeaks (const std::vector<float>& mono, double rate, std::vector<std::vector<std::pair<float, float>>>& frames,
+                    std::vector<float>& energy, double& hopSeconds);
+
 // Key from a 12-bin chroma (also used by the live display while LEARN listens).
+// One analysis frame for the 1.2 key model: note-salience chroma (12, max 1), bass-root chroma (12, max 1), loudness weight,
+// onset (energy rise), 1 = sounding (0 = silent frame).
+using KeyFrame = std::array<float, 27>;
+// salience: the note-salience chroma; frames: the per-frame model input (without frames the loops profile falls back to
+// the published-profile mix).
 KeyResult keyFromChroma (const std::array<float, 12>& full, const std::array<float, 12>& bass, const KeyOptions& o,
-                         const std::array<float, 12>& roots = {});
+                         const std::array<float, 12>& roots = {}, const std::array<float, 12>& salience = {},
+                         const std::vector<KeyFrame>* frames = nullptr);
 
 // "Loop_128_Fm.wav" -> 128; "90bpm" -> 90; 0 when there's no believable tempo (60..200) in the name.
 double bpmFromFilename (const std::string& name);
