@@ -247,8 +247,8 @@ static void detectionTests()
         }
         std::array<float, 12> ones; ones.fill (1.0f);
         const auto k = af::keyFromChroma (ones, ones, af::KeyOptions(), ones, ones, &fr);
-        static const float want[24] = { -2.544249f, -2.627741f, -2.522964f, -2.809431f, -2.015007f, -2.474565f, -2.695739f, -2.924058f, -2.149660f, -2.511810f, -2.400218f, -2.668543f,
-                                         -1.363573f, -1.258355f, -1.200866f, -1.705727f, -1.199955f, -1.445425f, -1.216496f, -1.571532f, -1.378386f, -1.034583f, -1.155334f, -1.975581f };
+        static const float want[24] = { -3.050495f, -3.554943f, -3.348800f, -3.330488f, -2.853786f, -2.961691f, -3.385137f, -3.345912f, -3.006086f, -3.096109f, -3.346700f, -3.241109f,
+                                         -2.059898f, -2.189504f, -2.084559f, -2.335245f, -1.710256f, -1.705146f, -2.181791f, -2.163218f, -1.987274f, -1.679127f, -1.889023f, -2.476273f };
         float worst = 0; for (int i = 0; i < 24; ++i) worst = std::max (worst, std::abs (k.scores[(size_t) i] - want[i]));
         check (k.root == 9 && k.minor && worst < 1e-4f, "key model = Python reference (largest score difference " + juce::String (worst, 7) + ")");
     }

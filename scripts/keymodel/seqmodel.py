@@ -41,14 +41,19 @@ def batchify(X,idx,crop=None,roll=False,rng=None):
 def fit(X,R,idx,epochs=40,H=24,k1=5,k2=1,lr=3e-3,wd=1e-3,seed=0,bal=0.5,crop=54):
     torch.manual_seed(seed); rng=np.random.default_rng(seed); net=Net(H,k1,k2)
     opt=torch.optim.AdamW(net.parameters(),lr=lr,weight_decay=wd)
-    y=torch.tensor(R[:,1]*12+R[:,0]); nm=np.bincount(R[idx,1],minlength=2); cw=torch.tensor((len(idx)/(2*np.maximum(nm,1)))**bal,dtype=torch.float32)
+    # minor = 2: the file name gave the home note but not major / minor -> the loss is on either mode of that note
+    part=torch.tensor(R[:,1]==2); y=torch.tensor(np.where(R[:,1]==2,R[:,0],R[:,1]*12+R[:,0]))
+    nm=np.bincount(R[idx,1],minlength=3)[:2]; w=(len(idx)/(2*np.maximum(nm,1)))**bal
+    cw=torch.tensor(np.append(w,1.0),dtype=torch.float32)
     sched=torch.optim.lr_scheduler.OneCycleLR(opt,max_lr=lr,total_steps=epochs*((len(idx)+63)//64))
     for ep in range(epochs):
         p=rng.permutation(idx)
         for b in range(0,len(p),64):
             bi=p[b:b+64]; x=batchify(X,bi,crop=crop,roll=True,rng=rng)
             o=net(x).permute(0,2,1).reshape(len(bi),24)
-            loss=(nn.functional.cross_entropy(o,y[bi],reduction='none')*cw[R[bi,1]]).mean()
+            lp=torch.log_softmax(o,1); yb=y[bi]; ar=torch.arange(len(bi))
+            nll=torch.where(part[bi],-torch.logaddexp(lp[ar,yb],lp[ar,(yb+12)%24]),-lp[ar,yb])
+            loss=(nll*cw[R[bi,1]]).mean()
             opt.zero_grad(); loss.backward(); opt.step(); sched.step()
     return net
 def predict(net,X,idx):

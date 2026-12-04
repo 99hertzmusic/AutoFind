@@ -19,6 +19,7 @@ def load(name):
     """name.tsv + fr-name.bin -> X (list of T x 27), R (N x 2 root, minor), categories, pack groups, paths, C++ outputs"""
     rows=read_list(f'{name}.tsv'); fr=read_frames(f'fr-{name}.bin'); X=[];R=[];C=[];G=[];P=[];cpp=[]
     for i,(x,s,r,m) in sorted(fr.items()):
+        if len(x)==0: continue   # too short / silent: the plugin can't read a key from it either
         X.append(x); R.append((rows[i]['root'],rows[i]['minor'])); C.append(rows[i]['cat'])
         G.append(rows[i]['grp'] or '/'.join(rows[i]['path'].split('/')[:7])); P.append(rows[i]['path']); cpp.append((s,r,m))
     return X,np.array(R),C,G,P,cpp

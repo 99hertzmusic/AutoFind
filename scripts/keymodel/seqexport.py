@@ -18,7 +18,7 @@ hdr=f'''#pragma once
 // chroma and the bass-root chroma (each rotated so the candidate home note is first, summed to 1, minus 1/12), loudness
 // weight, onset, sounding flag. Conv1d {M['D']}->{H} (kernel {k1}) -> ReLU -> Conv1d {H}->{H} (kernel {k2}) -> ReLU -> pooled over time
 // (loudness-weighted mean + max) -> {2*H}->{H} -> ReLU -> major / minor score. The same weights judge all 12 candidates.
-// Trained on {M['nTrain']} labelled loops (Splice packs + Sam's sample packs + Logic's Apple Loops) from packs in neither test set.
+// Trained on {M['nTrain']} labelled loops (Splice + Sam's sample packs; no Apple Loops) from packs in neither test set.
 
 namespace af::keymodel
 {{

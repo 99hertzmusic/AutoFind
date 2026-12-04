@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.24)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Universal binary")
 
-project(AutoFind VERSION 1.2.0)
+project(AutoFind VERSION 1.2.1)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(AUTOFIND_COPY_PLUGIN_AFTER_BUILD "Copy built plugins into local plug-in folders" OFF)
@@ -99,7 +99,7 @@ if(AUTOFIND_BUILD_TEST)
     juce_add_console_app(AutoFindTest PRODUCT_NAME "AutoFindTest")
     target_sources(AutoFindTest PRIVATE Test/Main.cpp ${AUTOFIND_SOURCES})
     target_compile_definitions(AutoFindTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_STANDALONE_APPLICATION=1
-        AUTOFIND_TEST=1 JucePlugin_VersionString="1.2.0" JucePlugin_Name="AutoFind" JUCE_MODAL_LOOPS_PERMITTED=1)
+        AUTOFIND_TEST=1 JucePlugin_VersionString="1.2.1" JucePlugin_Name="AutoFind" JUCE_MODAL_LOOPS_PERMITTED=1)
     target_compile_features(AutoFindTest PRIVATE cxx_std_17)
     target_link_libraries(AutoFindTest PRIVATE AutoFindData juce::juce_audio_utils juce::juce_dsp juce::juce_cryptography signalsmith-stretch juce::juce_recommended_config_flags)
 endif()
