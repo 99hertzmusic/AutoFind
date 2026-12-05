@@ -59,6 +59,96 @@ int main (int argc, char** argv)
         juce::File (juce::String (argv[3])).replaceWithText (out.joinIntoString ("\n") + "\n");
         return 0;
     }
+    if (argc > 3 && juce::String (argv[1]) == "names")
+    {
+        // names list.tsv out.tsv: af::keyFromFilename on each path's file name (no audio): root <tab> minor (-1 = none)
+        juce::StringArray rows; juce::File (juce::String (argv[2])).readLines (rows);
+        juce::StringArray out;
+        for (auto& l : rows)
+        {
+            if (l.isEmpty()) continue;
+            const auto path = l.upToFirstOccurrenceOf ("\t", false, false);
+            int r = -1; bool m = false;
+            const bool f = af::keyFromFilename (juce::File (path).getFileNameWithoutExtension().toStdString(), r, m);
+            out.add (path + "\t" + juce::String (f ? r : -1) + "\t" + juce::String (f ? (int) m : -1));
+        }
+        juce::File (juce::String (argv[3])).replaceWithText (out.joinIntoString ("\n") + "\n");
+        return 0;
+    }
+    if (argc > 3 && juce::String (argv[1]) == "oneshots")
+    {
+        // oneshots list.tsv out.tsv: the plugin's own drop path (analyseSample) per file, label never used, plus hit-pitch
+        // variants for tuning. List: path <tab> label pc <tab> type <tab> group ...
+        juce::StringArray rows; { juce::StringArray l; juce::File (juce::String (argv[2])).readLines (l); rows = l; }
+        std::vector<std::pair<juce::String, af::HitOptions>> vars;
+        auto add = [&] (const char* n, auto f) { af::HitOptions o; f (o); vars.push_back ({ n, o }); };
+        add ("default", [] (af::HitOptions&) {});
+        add ("max350", [] (af::HitOptions& o) { o.maxHz = 350; });
+        add ("max500", [] (af::HitOptions& o) { o.maxHz = 500; });
+        add ("max1200", [] (af::HitOptions& o) { o.maxHz = 1200; });
+        add ("max2500", [] (af::HitOptions& o) { o.maxHz = 2500; });
+        add ("skip10", [] (af::HitOptions& o) { o.skipMs = 10; });
+        add ("skip80", [] (af::HitOptions& o) { o.skipMs = 80; });
+        add ("skip150", [] (af::HitOptions& o) { o.skipMs = 150; });
+        add ("flat0", [] (af::HitOptions& o) { o.flatten = 0; });
+        add ("flat0.5", [] (af::HitOptions& o) { o.flatten = 0.5f; });
+        add ("harm1", [] (af::HitOptions& o) { o.harmonics = 1; });
+        add ("harm3", [] (af::HitOptions& o) { o.harmonics = 3; });
+        add ("harm10", [] (af::HitOptions& o) { o.harmonics = 10; });
+        add ("body300", [] (af::HitOptions& o) { o.maxBodyMs = 300; });
+        add ("body2000", [] (af::HitOptions& o) { o.maxBodyMs = 2000; });
+        add ("body2000skip80", [] (af::HitOptions& o) { o.maxBodyMs = 2000; o.skipMs = 80; });
+        add ("max1200skip80", [] (af::HitOptions& o) { o.maxHz = 1200; o.skipMs = 80; });
+        std::vector<juce::String> out (rows.size());
+        std::atomic<size_t> next { 0 };
+        auto work = [&]
+        {
+            for (size_t i; (i = next++) < (size_t) rows.size();)
+            {
+                const auto t = juce::StringArray::fromTokens (rows[(int) i], "\t", "");
+                const juce::File f (t[0]);
+                std::vector<float> mono; double rate;
+                if (! bench::loadMono (f, mono, rate, 60.0)) { out[i] = t[0] + "\tLOADFAIL"; continue; }
+                double lr; const auto low = af::downsample (mono.data(), (int) mono.size(), rate, lr);
+                const auto k = af::detectKey (low, lr);
+                const auto mt = af::classifyMaterial (low, lr, k);
+                const auto hs = af::detectHitPitch (mono, rate);
+                const auto hl = af::detectLoopHitPitch (low, lr);
+                // the plugin: tonal -> key root; one-shot -> detectHitPitch; drum loop -> detectLoopHitPitch (invalid -> tonal)
+                int kind = (int) mt.kind; double midi = -1; float clar = 0; int pc = k.root;
+                if (mt.kind != af::Material::tonal)
+                {
+                    const auto& h = mt.kind == af::Material::oneShot ? hs : hl;
+                    if (h.valid()) { midi = h.midi; clar = h.clarity; pc = h.pitchClass(); } else kind = 0;
+                }
+                int attacks = 0;   // classifyMaterial's own attack count (copied: Analysis.cpp keeps it internal)
+                {
+                    const int w = std::max (1, (int) (lr * 0.01));
+                    std::vector<double> e (low.size() / (size_t) w + 1, 0.0);
+                    for (size_t j = 0; j < low.size(); ++j) e[j / (size_t) w] += (double) low[j] * low[j];
+                    const double emx = *std::max_element (e.begin(), e.end());
+                    for (size_t j = 3; j < e.size(); ++j)
+                        if (e[j] > 0.25 * emx && e[j] > 4.0 * e[j - 3]) { ++attacks; j += 5; }
+                    if (e.size() > 0 && e[0] > 0.25 * emx) ++attacks;
+                }
+                int fr = -1; bool fm = false;
+                const bool named = af::keyFromFilename (f.getFileNameWithoutExtension().toStdString(), fr, fm);
+                juce::String l; l << t[0] << "\t" << kind << "\t" << pc << "\t" << juce::String (midi, 3) << "\t" << juce::String (clar, 3)
+                                  << "\t" << k.root << "\t" << (int) k.minor << "\t" << juce::String (k.confidence, 3) << "\t" << juce::String (k.tonality, 3)
+                                  << "\t" << juce::String (mt.percussive, 3) << "\t" << juce::String (mt.hitShareAbove, 3) << "\t" << juce::String (mt.onsetsPerSecond, 2)
+                                  << "\t" << juce::String (mt.seconds, 3) << "\t" << (named ? fr : -1)
+                                  << "\t" << juce::String (hs.midi, 3) << "\t" << juce::String (hs.clarity, 3) << "\t" << juce::String (hl.midi, 3) << "\t" << juce::String (hl.clarity, 3) << "\t" << attacks;
+                if (juce::SystemStats::getEnvironmentVariable ("AF_NOVARS", "").isEmpty()) for (auto& [n, o] : vars) { const auto h = af::detectHitPitch (mono, rate, o); l << "\t" << juce::String (h.midi, 3) << "\t" << juce::String (h.clarity, 3); }
+                out[i] = l;
+            }
+        };
+        std::vector<std::thread> pool; const int nThreads = std::max (1, juce::SystemStats::getEnvironmentVariable ("AF_THREADS", "2").getIntValue());
+        for (int th = 0; th < nThreads; ++th) pool.emplace_back (work); for (auto& th : pool) th.join();
+        juce::String hdr = "path\tkind\tplugin_pc\tplugin_midi\tplugin_clarity\tkey_root\tkey_minor\tkey_conf\ttonality\tpercussive\thit_above\tonsets_ps\tseconds\tname_pc\toneshot_midi\toneshot_clar\tloophit_midi\tloophit_clar\tattacks";
+        for (auto& v : vars) hdr << "\tv_" << v.first << "_midi\tv_" << v.first << "_clar";
+        juce::File (juce::String (argv[3])).replaceWithText (hdr + "\n" + juce::StringArray (out.data(), (int) out.size()).joinIntoString ("\n") + "\n");
+        return 0;
+    }
     if (argc > 3 && juce::String (argv[1]) == "hits")
     {
         std::vector<bench::HitVariant> v;
@@ -179,12 +269,12 @@ int main (int argc, char** argv)
     if (mode == "tempo") { tv = sweepTempoVariants(); kv.clear(); }
     else
     {
-        kv.push_back ({ "AutoFind 1.2.1 (audio only)", af::KeyOptions() });
+        kv.push_back ({ "AutoFind 1.2.2 (audio only)", af::KeyOptions() });
         { af::KeyOptions o; o.profile = af::profLoopsV1; kv.push_back ({ "AutoFind 1.0.0 linear model (audio only, on the fixed chroma)", o }); }
         { af::KeyOptions o; o.profile = af::profEdma; kv.push_back ({ "baseline: same chroma + EDMA profile (Faraldo / Essentia)", o }); }
         { af::KeyOptions o; o.profile = af::profTemperley; kv.push_back ({ "baseline: same chroma + Temperley profile", o }); }
         { af::KeyOptions o; o.profile = af::profKrumhansl; kv.push_back ({ "baseline: same chroma + Krumhansl profile", o }); }
-        kv.push_back ({ "AutoFind 1.2.1 + key in the file name (drop mode)", af::KeyOptions(), true });
+        kv.push_back ({ "AutoFind 1.2.2 + key in the file name (drop mode)", af::KeyOptions(), true });
         tv.push_back ({ "audio only", af::TempoOptions(), false, false });
         tv.push_back ({ "audio + loop length", af::TempoOptions(), true, false });
         tv.push_back ({ "audio + loop length + file name", af::TempoOptions(), true, true });

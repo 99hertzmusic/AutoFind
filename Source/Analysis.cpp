@@ -954,21 +954,29 @@ double bpmFromFilename (const std::string& name)
 
 bool keyFromFilename (const std::string& name, int& root, bool& minor)
 {
-    // "_Fm", "_F#m", "_Bbmin", "_C_Major", "_Ebmaj", "_A" (a lone note between separators = major)
-    static const std::regex re (R"((?:^|[_\-\s\(\[,])([A-Ga-g])([#b]?)\s*(m|min|minor|maj|major|M)?(?=$|[_\-\s\)\]\.,]))", std::regex::icase);
-    std::smatch m;
-    std::string last; int lr = -1; bool lm = false;
+    // "_Fm", "_F#m", "_Bbmin", "_C_Major", "_Ebmaj", "_A" (a lone note between separators = major), and (1.2.2) a note with an
+    // octave number ("C3", "Eb1", "A#-1": one-shots and multisamples), "Fsharp" / "Bflat". Only a lowercase b is a flat, so
+    // "DBM_..." isn't D flat. A note that carries an accidental, octave or mode beats a bare letter ("F9 808 Tone A B3" = B; a lone
+    // capital M doesn't count, so "03_BM_Bass_Loop_126_C" stays C); otherwise the last note wins.
+    // (1.2.2, 274 labelled one-shots: names read right 162 -> 226 of 226, wrong 18 -> 0; 719 labelled loops unchanged.)
+    static const std::regex re (R"((?:^|[_\-\s\(\[,])([A-Ga-g])(#|b|[Ss][Hh][Aa][Rr][Pp]|[Ff][Ll][Aa][Tt])?(-?[0-8](?![0-9]))?\s*([Mm][Ii][Nn][Oo][Rr]|[Mm][Ii][Nn]|[Mm][Aa][Jj][Oo][Rr]|[Mm][Aa][Jj]|m|M)?(?=$|[_\-\s\)\]\.,]))");
+    int lr = -1; bool lm = false, strongSeen = false;
     for (auto it = std::sregex_iterator (name.begin(), name.end(), re); it != std::sregex_iterator(); ++it)
     {
         const auto& mm = *it;
+        const bool strong = mm[2].matched || mm[3].matched || (mm[4].matched && mm[4].str() != "M");   // "BM_" pack prefixes stay weak
+        if (strongSeen && ! strong) continue;   // a bare letter never overrides a qualified note
         const char c = (char) std::toupper (mm[1].str()[0]);
         static const int base[] = { 9, 11, 0, 2, 4, 5, 7 };   // A..G
         int r = base[c - 'A'];
-        if (mm[2].str() == "#") r = (r + 1) % 12;
-        if (mm[2].str() == "b" || mm[2].str() == "B") r = (r + 11) % 12;
-        auto q = mm[3].str();
+        auto acc = mm[2].str();
+        for (auto& ch : acc) ch = (char) std::tolower (ch);
+        if (acc == "#" || acc == "sharp") r = (r + 1) % 12;
+        if (acc == "b" || acc == "flat") r = (r + 11) % 12;
+        auto q = mm[4].str();
         if (q != "M") for (auto& ch : q) ch = (char) std::tolower (ch);   // "M" alone = major; "MIN" / "Min" = minor
         lr = r; lm = (q == "m" || q == "min" || q == "minor");
+        strongSeen = strongSeen || strong;
     }
     if (lr < 0) return false;
     root = lr; minor = lm;

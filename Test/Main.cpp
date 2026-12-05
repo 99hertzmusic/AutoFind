@@ -312,7 +312,16 @@ static void detectionTests()
     struct NK { const char* n; int root; bool minor; bool found; };
     for (auto c : { NK { "BOS_TOTW2_128_Vocal_Topline_Loop_Bm", 11, true, true }, NK { "Pad_F#min_120", 6, true, true },
                     NK { "Keys_Ebmaj_100", 3, false, true }, NK { "melody_C_128", 0, false, true }, NK { "drum_loop_174", -1, false, false },
-                    NK { "LUA_105_songstarter_glimmer_Cm", 0, true, true }, NK { "TL_AC_Keys_Loop_electric_piano_Close_Rolls_F#m_113", 6, true, true } })
+                    NK { "LUA_105_songstarter_glimmer_Cm", 0, true, true }, NK { "TL_AC_Keys_Loop_electric_piano_Close_Rolls_F#m_113", 6, true, true },
+                    // 1.2.2: octave numbers, sharp / flat words, lowercase-only flat, qualified note beats a bare letter
+                    NK { "SUB - 808 - C3 - Wet", 0, false, true }, NK { "808_kick_Eb1_long", 3, false, true },
+                    NK { "F9 Perc OrgBs A#2", 10, false, true }, NK { "Sub_A-1_hit", 9, false, true },
+                    NK { "kick_Fsharp", 6, false, true }, NK { "Tom_Bflat_low", 10, false, true }, NK { "Perc_C_Sharp", 0, false, true },
+                    NK { "kick_EB", -1, false, false }, NK { "kick_Bb", 10, false, true },
+                    NK { "DBM_PCVL_SHEBAD_VOCALRUN_17_67BPM_C-MINOR", 0, false, true }, NK { "DBM_vocal_Fm", 5, true, true },
+                    NK { "F9 808 Tone A B3", 11, false, true }, NK { "F9 808 Tone B C#4_0001", 1, false, true },
+                    NK { "Kick - Baker - G#", 8, false, true }, NK { "Kick - 2Step - A", 9, false, true }, NK { "Bass_C10", -1, false, false },
+                    NK { "03_BM_Bass_Loop_126_C", 0, false, true } })
     {
         int r = -1; bool m = false;
         const bool f = af::keyFromFilename (c.n, r, m);
