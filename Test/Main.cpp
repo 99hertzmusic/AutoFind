@@ -318,10 +318,15 @@ static void detectionTests()
                     NK { "F9 Perc OrgBs A#2", 10, false, true }, NK { "Sub_A-1_hit", 9, false, true },
                     NK { "kick_Fsharp", 6, false, true }, NK { "Tom_Bflat_low", 10, false, true }, NK { "Perc_C_Sharp", 0, false, true },
                     NK { "kick_EB", -1, false, false }, NK { "kick_Bb", 10, false, true },
-                    NK { "DBM_PCVL_SHEBAD_VOCALRUN_17_67BPM_C-MINOR", 0, false, true }, NK { "DBM_vocal_Fm", 5, true, true },
+                    NK { "DBM_PCVL_SHEBAD_VOCALRUN_17_67BPM_C-MINOR", 0, true, true }, NK { "DBM_vocal_Fm", 5, true, true },
                     NK { "F9 808 Tone A B3", 11, false, true }, NK { "F9 808 Tone B C#4_0001", 1, false, true },
                     NK { "Kick - Baker - G#", 8, false, true }, NK { "Kick - 2Step - A", 9, false, true }, NK { "Bass_C10", -1, false, false },
-                    NK { "03_BM_Bass_Loop_126_C", 0, false, true } })
+                    NK { "03_BM_Bass_Loop_126_C", 0, false, true },
+                    // 1.2.3: a mode word after a separator joins its note
+                    NK { "Top_C_Min_124", 0, true, true }, NK { "Lead_G#_MINOR", 8, true, true }, NK { "Vox C-MINOR", 0, true, true },
+                    NK { "Vox C MIN 124", 0, true, true }, NK { "hook_Cmin", 0, true, true }, NK { "Chant_A_MINOR_120", 9, true, true },
+                    NK { "Pad_Bb_Major", 10, false, true }, NK { "Keys - D - maj", 2, false, true }, NK { "Lead_Fsharp_Minor", 6, true, true },
+                    NK { "Vocal_A_m_take", 9, false, true }, NK { "Vocal_E_Minimal_120", 4, false, true } })
     {
         int r = -1; bool m = false;
         const bool f = af::keyFromFilename (c.n, r, m);

@@ -269,12 +269,12 @@ int main (int argc, char** argv)
     if (mode == "tempo") { tv = sweepTempoVariants(); kv.clear(); }
     else
     {
-        kv.push_back ({ "AutoFind 1.2.2 (audio only)", af::KeyOptions() });
+        kv.push_back ({ "AutoFind 1.2.3 (audio only)", af::KeyOptions() });
         { af::KeyOptions o; o.profile = af::profLoopsV1; kv.push_back ({ "AutoFind 1.0.0 linear model (audio only, on the fixed chroma)", o }); }
         { af::KeyOptions o; o.profile = af::profEdma; kv.push_back ({ "baseline: same chroma + EDMA profile (Faraldo / Essentia)", o }); }
         { af::KeyOptions o; o.profile = af::profTemperley; kv.push_back ({ "baseline: same chroma + Temperley profile", o }); }
         { af::KeyOptions o; o.profile = af::profKrumhansl; kv.push_back ({ "baseline: same chroma + Krumhansl profile", o }); }
-        kv.push_back ({ "AutoFind 1.2.2 + key in the file name (drop mode)", af::KeyOptions(), true });
+        kv.push_back ({ "AutoFind 1.2.3 + key in the file name (drop mode)", af::KeyOptions(), true });
         tv.push_back ({ "audio only", af::TempoOptions(), false, false });
         tv.push_back ({ "audio + loop length", af::TempoOptions(), true, false });
         tv.push_back ({ "audio + loop length + file name", af::TempoOptions(), true, true });
